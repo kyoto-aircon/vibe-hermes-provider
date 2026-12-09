@@ -1,7 +1,10 @@
-# hermes-vibe
+# vibe-hermes-provider
 
 Mistral Vibe for Hermes Agent: a model provider that runs **your own installed
 `vibe-acp`** — stock, unpatched Vibe over ACP.
+
+Repo `vibe-hermes-provider`, plugin package `hermes-vibe`, provider id `vibe`. Only the
+repo name moved; every id your commands already use still works.
 
 No shim. No pinned Vibe version. No POSIX-only launcher. No patching of Vibe's tools,
 prompts or credential files.
@@ -35,13 +38,13 @@ vibe --setup                        # sign in once
 Then either install from git:
 
 ```sh
-hermes plugins install kyoto-aircon/hermes-vibe --enable
+hermes plugins install kyoto-aircon/vibe-hermes-provider --enable
 ```
 
 or drop the directory in as a user provider (picked up without a restart):
 
 ```sh
-git clone https://github.com/kyoto-aircon/hermes-vibe \
+git clone https://github.com/kyoto-aircon/vibe-hermes-provider \
   "$HOME/.hermes/plugins/model-providers/hermes-vibe"
 ```
 
@@ -58,10 +61,12 @@ Provider id: `vibe`. Aliases kept so older commands keep working: `vibe-acp`,
 
 ## Portability
 
-The sign-in hint Hermes shows resolves the name to an absolute path, e.g.
-`C:\Users\you\...\vibe-acp.EXE --setup`. That is the host rendering a paste-able
-command, not a path stored here: the profile carries only the name `vibe-acp`, and
-`VIBE_ACP_BIN` overrides it when you want a specific binary.
+The profile resolves the binary when the plugin loads, on whichever machine and OS is
+loading it, so the source stores no path and nothing needs editing per platform. The
+sign-in hint Hermes shows still prints an absolute path, e.g.
+`C:\Users\you\...\vibe-acp.EXE --setup`: that is the host rendering a paste-able command
+from whatever it resolved, not a path kept here. `VIBE_ACP_BIN` overrides the resolution
+when you want a specific binary.
 
 
 Vibe is found in this order, on every platform:
@@ -78,6 +83,19 @@ session is picked up rather than frozen at import. Any Vibe version that speaks 
 works: model ids, thinking levels and context limits are read live from the CLI
 (`configOptions` in ACP v1, or the older `models.availableModels` payload), never from a
 list baked into this plugin.
+
+## Which models you can pick
+
+The list comes from your CLI, not from this repo: `mistral-large-4-0`, `zai-glm-5-3`,
+whatever your install and account offer right now. Two host seams read it —
+`fetch_models()` for the `/model` picker and the Desktop model list, `discover_models()`
+for `hermes model` setup — and both share one read, cached for 60 seconds. A picker
+refresh therefore costs one subprocess spawn, and a Vibe upgrade with new ids appears a
+minute later instead of after a plugin update.
+
+When `vibe-acp` cannot be started the list is empty rather than invented: there are no
+pinned ids to go stale here. `hermes -z 'Reply with OK.' --provider vibe` is the check
+that the binary, not just the catalogue, is wired up.
 
 ## Verify your own billing
 
@@ -105,11 +123,14 @@ control.
 ## Tests
 
 ```sh
-python -m unittest test_vibe_binary
+python -m unittest test_vibe_binary test_profile_catalog
 ```
 
-Binary discovery is standard-library only, so the suite runs without Hermes, without
-Vibe and without network. Provider wiring is covered by Hermes' own gate:
+Both suites are standard-library only, so they run without Hermes, without Vibe and
+without network. `test_profile_catalog` stubs the host modules to pin the model-list
+seam — the base `fetch_models` returns `None` for an `acp://` base URL, which is how a
+registered provider ends up listing nothing in the picker. Provider wiring is also
+covered by Hermes' own gate:
 
 ```sh
 hermes plugins validate .

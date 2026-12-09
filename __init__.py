@@ -9,6 +9,7 @@ disables Vibe's tools, or touches its credentials: the subprocess signs in as it
 from __future__ import annotations
 
 import importlib.util
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,10 @@ _AUTH_TOKENS = (
     "sign in", "sign-in", "signin", "log in", "login", "unauthorised", "unauthorized",
     "not authenticated", "authentication", "no api key", "setup",
 )
+
+_MODELS_TTL_SECONDS = 60.0
+_models_cache: list[str] = []
+_models_cached_at = 0.0
 
 
 class VibeACPClient(ACPClient):
@@ -59,6 +64,25 @@ class VibeACPClient(ACPClient):
         return None
 
 
+def _live_model_ids() -> list[str] | None:
+    """The ids the installed CLI offers right now, briefly cached. Nothing is pinned.
+
+    Two seams ask for the same list inside one process: the picker's ``fetch_models`` and
+    the setup flow's ``discover_models``. The cache keeps that to one subprocess spawn,
+    and the short lifetime means a Vibe upgrade with new ids shows up a minute later.
+    """
+    global _models_cache, _models_cached_at
+    if _models_cache and time.monotonic() - _models_cached_at < _MODELS_TTL_SECONDS:
+        return list(_models_cache)
+    try:
+        ids = list(VibeACPClient().list_models())
+    except Exception:
+        return None
+    if ids:
+        _models_cache, _models_cached_at = ids, time.monotonic()
+    return ids or None
+
+
 class VibeProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         # The core resolves process_command/process_args for us; dropping them here lets
@@ -67,13 +91,26 @@ class VibeProfile(ProviderProfile):
             client_kwargs.pop(key, None)
         return VibeACPClient(**client_kwargs)
 
+    def fetch_models(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout: float = 8.0,
+    ) -> list[str] | None:
+        """The model list ``/model`` and the Desktop picker read for an ACP provider.
+
+        The base implementation would GET ``acp://mistral-vibe/models``; there is no such
+        endpoint, so without this override the provider row is registered but lists nothing.
+        """
+        return _live_model_ids()
+
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
         """The CLI's own picker, read from a throwaway session. No prompt is sent."""
-        try:
-            ids = VibeACPClient().list_models()
-        except Exception:
+        ids = _live_model_ids()
+        if not ids:
             return None
-        return [{"id": model_id, "label": model_id, "note": ""} for model_id in ids] or None
+        return [{"id": model_id, "label": model_id, "note": ""} for model_id in ids]
 
 
 register_provider(
@@ -88,11 +125,11 @@ register_provider(
         env_vars=(),
         base_url=VibeACPClient.marker_base_url,
         auth_type="external_process",
-        # Portable on purpose: the profile carries no machine path, so the sign-in
-        # command reads "vibe-acp --setup" for everyone. Hermes resolves the name on
-        # PATH (plus ~/.local/bin); create_client re-discovers by absolute path on
-        # every spawn, so a thin GUI PATH cannot stop a turn from starting.
-        process_command=_bin.BIN_NAME,
+        # Discovered at registration on whatever machine is loading the plugin, so the source
+        # carries no path. A binary outside PATH (uv tool shims, pip --user) still counts as
+        # configured; create_client re-discovers on every spawn, so a moved or upgraded
+        # binary is picked up instead of being frozen for the life of the process.
+        process_command=_bin.find_vibe_acp() or _bin.BIN_NAME,
         process_command_env_vars=(_bin.ENV_OVERRIDE,),
         process_args=(),
         login_args=("--setup",),
