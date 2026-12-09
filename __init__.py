@@ -54,6 +54,21 @@ class VibeACPClient(ACPClient):
         # PATH between turns is picked up instead of being frozen for the process life.
         return _bin.find_vibe_acp() or _bin.BIN_NAME
 
+    def _create_chat_completion(self, **kwargs: Any) -> Any:
+        """Drop the host's tool schemas before they reach the prompt.
+
+        Hermes forwards its whole toolset as text and expects tool calls back in
+        ``<tool_call>`` blocks. The model reads those names as callable and asks for
+        ``terminal``; Vibe's harness only accepts tools it declared itself and refuses
+        the rest client-side — ``InvalidToolCall: unsupported top-level tool "terminal"``
+        — so the turn dies before a tool runs. Vibe executes its own tools inside the
+        session regardless, which is the point of this provider, so the only thing the
+        schema list contributes here is names that cannot work.
+        """
+        kwargs["tools"] = None
+        kwargs["tool_choice"] = None
+        return super()._create_chat_completion(**kwargs)
+
     def early_exit_error(self, stderr_text: str) -> str | None:
         text = (stderr_text or "").strip()
         lowered = text.lower()

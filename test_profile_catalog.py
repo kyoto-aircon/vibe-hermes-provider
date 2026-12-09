@@ -31,6 +31,7 @@ class FakeACPClient:
     spawns = 0
     ids = ("alpha", "beta")
     fail = False
+    calls: list = []
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -40,6 +41,10 @@ class FakeACPClient:
         if FakeACPClient.fail:
             raise RuntimeError("vibe-acp is not signed in")
         return list(FakeACPClient.ids)
+
+    def _create_chat_completion(self, **kwargs):
+        FakeACPClient.calls.append(kwargs)
+        return "completion"
 
 
 class FakeProfile:
@@ -90,6 +95,7 @@ class CatalogSeamTest(unittest.TestCase):
         FakeACPClient.spawns = 0
         FakeACPClient.fail = False
         FakeACPClient.ids = ("alpha", "beta")
+        FakeACPClient.calls = []
         self.plugin, registered = _load_plugin()
         self.assertEqual(len(registered), 1)
         self.profile = registered[0]
@@ -119,6 +125,22 @@ class CatalogSeamTest(unittest.TestCase):
     def test_client_drops_host_resolved_command_so_it_can_rediscover(self):
         client = self.profile.create_client(command="stale", args=["--x"], model="m")
         self.assertEqual(client.kwargs, {"model": "m"})
+
+    def test_host_tool_schemas_never_reach_the_prompt(self):
+        # A forwarded name like "terminal" is what the harness refuses as
+        # InvalidToolCall: unsupported top-level tool "terminal".
+        client = self.plugin.VibeACPClient()
+        client._create_chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[{"type": "function", "function": {"name": "terminal"}}],
+            tool_choice="auto",
+        )
+        self.assertEqual(len(FakeACPClient.calls), 1)
+        call = FakeACPClient.calls[0]
+        self.assertIsNone(call["tools"])
+        self.assertIsNone(call["tool_choice"])
+        self.assertEqual(call["model"], "m")
 
     def test_declaration_matches_what_the_host_expects(self):
         self.assertEqual(self.profile.name, "vibe")

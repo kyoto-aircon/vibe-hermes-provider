@@ -121,28 +121,25 @@ which allowance the tokens come from, use one of those; if you want the Vibe buc
 is the honest price. Shrinking the context Hermes sends — a fresh session, fewer loaded
 skills and plugins — is the lever that actually moves the number.
 
-## One known limitation: flat tool names
+## Tool calls
 
-Observed in Hermes Desktop with this provider selected, on 2026-12-09 (Hermes 1.0.0,
-`vibe-acp` 3.2.1):
+Hermes forwards its whole toolset into the ACP prompt and expects the agent to answer with
+`<tool_call>` blocks. Vibe's harness declares only its own tools and refuses anything else
+client-side, before a request leaves the machine:
 
 ```
-terminal        → InvalidToolCall: unsupported top-level tool "terminal"
-run_typescript  → accepted, ran, returned a real tool error
+terminal  → InvalidToolCall: unsupported top-level tool "terminal"
 ```
 
-The rejection happens client-side, in the bridge that validates a tool call before any
-request reaches the provider — a provider fault would read as auth, quota, 5xx or
-`provider_unavailable`. The accepted call proves the ACP channel and the model's
-tool-calling both work; what fails is a name skew, because Vibe's own tool is flat
-(`terminal`) while the bridge accepts its own curated names plus the namespaced
-`tools.*` ones.
+The model reads the forwarded names as callable, asks for one, and the turn dies with no
+tool run. So this client hands the session no schemas at all — Vibe executes its own tools
+inside the session, which is the whole point of the provider, and the forwarded list could
+only contribute names that cannot work here.
 
-Nothing here can correct that: `ProviderProfile` exposes no tool-name mapping, and the
-alternatives — patching Vibe's tool names, or declaring fewer tools — are exactly the
-things this project refuses to do. Until the bridge or the ACP adapter maps the names,
-tool-heavy work in the Desktop is better served by a direct-API provider, and this
-provider by chat, code reading and file edits.
+Verified end to end with the real host class and a schema for `terminal` still in the
+request: the model noted that tool was not wired, used its own shell instead, wrote the
+file it was told to write, and returned plain text with no tool calls and no
+`InvalidToolCall`.
 
 ## Verify your own billing
 
