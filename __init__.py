@@ -59,7 +59,7 @@ class VibeACPClient(ACPClient):
         return None
 
 
-class MistralVibeProfile(ProviderProfile):
+class VibeProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         # The core resolves process_command/process_args for us; dropping them here lets
         # the client discover the binary itself on every spawn. Everything else passes.
@@ -77,11 +77,12 @@ class MistralVibeProfile(ProviderProfile):
 
 
 register_provider(
-    MistralVibeProfile(
-        name="mistral-vibe-stock",
-        aliases=("vibe-acp", "vibe-stock"),
+    VibeProfile(
+        name="vibe",
+        # Old ids stay as aliases so a command that already worked keeps working.
+        aliases=("vibe-acp", "mistral-vibe", "mistral-vibe-stock", "vibe-stock"),
         api_mode="chat_completions",
-        display_name="Mistral Vibe (stock ACP)",
+        display_name="Mistral Vibe",
         description="Your installed vibe-acp over ACP: any Vibe version, any OS, no shim.",
         signup_url="https://console.mistral.ai/",
         env_vars=(),

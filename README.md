@@ -1,7 +1,7 @@
-# mistral-vibe-stock
+# hermes-vibe
 
-A Hermes Agent model provider that runs **your own installed `vibe-acp`** — stock,
-unpatched Mistral Vibe over ACP.
+Mistral Vibe for Hermes Agent: a model provider that runs **your own installed
+`vibe-acp`** — stock, unpatched Vibe over ACP.
 
 No shim. No pinned Vibe version. No POSIX-only launcher. No patching of Vibe's tools,
 prompts or credential files.
@@ -35,14 +35,14 @@ vibe --setup                        # sign in once
 Then either install from git:
 
 ```sh
-hermes plugins install kyoto-aircon/mistral-vibe-stock --enable
+hermes plugins install kyoto-aircon/hermes-vibe --enable
 ```
 
 or drop the directory in as a user provider (picked up without a restart):
 
 ```sh
-git clone https://github.com/kyoto-aircon/mistral-vibe-stock \
-  "$HOME/.hermes/plugins/model-providers/mistral-vibe-stock"
+git clone https://github.com/kyoto-aircon/hermes-vibe \
+  "$HOME/.hermes/plugins/model-providers/hermes-vibe"
 ```
 
 On Windows `$HOME/.hermes` is `%LOCALAPPDATA%\hermes`.
@@ -50,10 +50,11 @@ On Windows `$HOME/.hermes` is `%LOCALAPPDATA%\hermes`.
 Select it:
 
 ```sh
-hermes -z 'Reply with OK.' --provider mistral-vibe-stock
+hermes -z 'Reply with OK.' --provider vibe
 ```
 
-Provider id: `mistral-vibe-stock`. Aliases: `vibe-acp`, `vibe-stock`.
+Provider id: `vibe`. Aliases kept so older commands keep working: `vibe-acp`,
+`mistral-vibe`, `mistral-vibe-stock`, `vibe-stock`.
 
 ## Portability
 
