@@ -1,6 +1,6 @@
 name: hermes-vibe
 kind: model-provider
-version: "0.3.0"
+version: "0.3.1"
 description: >-
   Mistral Vibe for Hermes Agent over ACP: your installed vibe-acp, any Vibe
   version, any OS. No shim, no version pin, no patching of Vibe's tools or

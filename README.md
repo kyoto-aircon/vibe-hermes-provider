@@ -97,6 +97,30 @@ When `vibe-acp` cannot be started the list is empty rather than invented: there 
 pinned ids to go stale here. `hermes -z 'Reply with OK.' --provider vibe` is the check
 that the binary, not just the catalogue, is wired up.
 
+## What the safe route costs
+
+Two agents in the path means two startups. Measured here (Vibe 3.2.1, Hermes 1.0.0,
+Windows, one-line prompt):
+
+| path | wall clock |
+| --- | --- |
+| `vibe -p "…"` — Vibe alone | 5.2 s |
+| `hermes -z "…" --provider vibe` | 10–13 s |
+| the same turn where one tool call is needed | 27 s |
+
+The delta is not model latency. It is `vibe-acp` starting and negotiating an ACP session
+(~3 s over the 0.6 s the binary alone needs), Hermes starting, and the prompt crossing a
+process boundary — and every extra model round trip inside a turn pays the session cost
+again, which is what a tool-heavy turn shows. Model listing is not part of it: the host
+caches that list for an hour, and this plugin adds only the read that fills it.
+
+So the tradeoff is real and worth stating: this route keeps the usage on the Vibe
+allowance and costs several seconds of setup per turn. Direct-API providers are quicker
+precisely because they skip the second agent. If interactive latency matters more than
+which allowance the tokens come from, use one of those; if you want the Vibe bucket, this
+is the honest price. Shrinking the context Hermes sends — a fresh session, fewer loaded
+skills and plugins — is the lever that actually moves the number.
+
 ## Verify your own billing
 
 Both allowances reset on the 1st and differ by roughly 10×, so one small run after a
