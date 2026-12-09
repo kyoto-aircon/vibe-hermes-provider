@@ -121,6 +121,29 @@ which allowance the tokens come from, use one of those; if you want the Vibe buc
 is the honest price. Shrinking the context Hermes sends — a fresh session, fewer loaded
 skills and plugins — is the lever that actually moves the number.
 
+## One known limitation: flat tool names
+
+Observed in Hermes Desktop with this provider selected, on 2026-12-09 (Hermes 1.0.0,
+`vibe-acp` 3.2.1):
+
+```
+terminal        → InvalidToolCall: unsupported top-level tool "terminal"
+run_typescript  → accepted, ran, returned a real tool error
+```
+
+The rejection happens client-side, in the bridge that validates a tool call before any
+request reaches the provider — a provider fault would read as auth, quota, 5xx or
+`provider_unavailable`. The accepted call proves the ACP channel and the model's
+tool-calling both work; what fails is a name skew, because Vibe's own tool is flat
+(`terminal`) while the bridge accepts its own curated names plus the namespaced
+`tools.*` ones.
+
+Nothing here can correct that: `ProviderProfile` exposes no tool-name mapping, and the
+alternatives — patching Vibe's tool names, or declaring fewer tools — are exactly the
+things this project refuses to do. Until the bridge or the ACP adapter maps the names,
+tool-heavy work in the Desktop is better served by a direct-API provider, and this
+provider by chat, code reading and file edits.
+
 ## Verify your own billing
 
 Both allowances reset on the 1st and differ by roughly 10×, so one small run after a
