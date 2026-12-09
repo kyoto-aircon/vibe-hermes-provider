@@ -88,10 +88,12 @@ register_provider(
         env_vars=(),
         base_url=VibeACPClient.marker_base_url,
         auth_type="external_process",
-        # Core pre-flights this before any client is built, so it has to be a real path,
-        # not "". It is discovered once per process here; create_client re-discovers per
-        # spawn so a mid-session upgrade or PATH change still lands.
-        process_command=_bin.find_vibe_acp() or _bin.BIN_NAME,
+        # Portable on purpose: the profile carries no machine path, so the sign-in
+        # command reads "vibe-acp --setup" for everyone. Hermes resolves the name on
+        # PATH (plus ~/.local/bin); create_client re-discovers by absolute path on
+        # every spawn, so a thin GUI PATH cannot stop a turn from starting.
+        process_command=_bin.BIN_NAME,
+        process_command_env_vars=(_bin.ENV_OVERRIDE,),
         process_args=(),
         login_args=("--setup",),
         supports_health_check=False,

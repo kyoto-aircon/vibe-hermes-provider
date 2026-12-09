@@ -12,6 +12,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vibe_binary  # noqa: E402
 
 
+class OneCodePathTest(unittest.TestCase):
+    """The same list drives every OS: no branch decides which names are tried."""
+
+    def test_both_spellings_are_probed_everywhere(self):
+        self.assertIn("vibe-acp", vibe_binary.SCRIPT_NAMES)
+        self.assertIn("vibe-acp.exe", vibe_binary.SCRIPT_NAMES)
+
+    def test_windows_spelling_found_via_path(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(shutil, "which", side_effect=lambda n: r"C:\tools\vibe-acp.exe" if n.endswith(".exe") else None):
+            self.assertEqual(vibe_binary.find_on_path(), r"C:\tools\vibe-acp.exe")
+
+    def test_dedupe_uses_the_filesystem_rules(self):
+        same = [Path("/x/bin/vibe-acp"), Path("/x/bin/vibe-acp")]
+        self.assertEqual(len(vibe_binary._dedupe(same)), 1)
+
+
 class FindVibeAcpTest(unittest.TestCase):
     def test_override_wins_even_when_missing(self):
         with patch.dict(os.environ, {"VIBE_ACP_BIN": r"C:\nowhere\vibe-acp.exe"}), \

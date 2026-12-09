@@ -58,6 +58,12 @@ Provider id: `vibe`. Aliases kept so older commands keep working: `vibe-acp`,
 
 ## Portability
 
+The sign-in hint Hermes shows resolves the name to an absolute path, e.g.
+`C:\Users\you\...\vibe-acp.EXE --setup`. That is the host rendering a paste-able
+command, not a path stored here: the profile carries only the name `vibe-acp`, and
+`VIBE_ACP_BIN` overrides it when you want a specific binary.
+
+
 Vibe is found in this order, on every platform:
 
 1. `VIBE_ACP_BIN` — explicit full path, trusted even if it does not exist (so the error
