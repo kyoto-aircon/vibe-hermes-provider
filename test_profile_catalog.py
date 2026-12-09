@@ -32,6 +32,7 @@ class FakeACPClient:
     ids = ("alpha", "beta")
     fail = False
     calls: list = []
+    prompts: list = []
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -45,6 +46,10 @@ class FakeACPClient:
     def _create_chat_completion(self, **kwargs):
         FakeACPClient.calls.append(kwargs)
         return "completion"
+
+    def _run_prompt(self, prompt_text, *, timeout_seconds, model=None):
+        FakeACPClient.prompts.append(prompt_text)
+        return ("sent", "")
 
 
 class FakeProfile:
@@ -96,6 +101,7 @@ class CatalogSeamTest(unittest.TestCase):
         FakeACPClient.fail = False
         FakeACPClient.ids = ("alpha", "beta")
         FakeACPClient.calls = []
+        FakeACPClient.prompts = []
         self.plugin, registered = _load_plugin()
         self.assertEqual(len(registered), 1)
         self.profile = registered[0]
@@ -141,6 +147,34 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertIsNone(call["tools"])
         self.assertIsNone(call["tool_choice"])
         self.assertEqual(call["model"], "m")
+
+    def test_host_tool_call_instructions_are_stripped_from_the_prompt(self):
+        # Hermes tells the agent to answer in <tool_call> blocks; Vibe then calls a tool
+        # named "tool_call", which its harness refuses. Keep the transcript, drop the
+        # instruction.
+        preamble = "Emit tool calls as <tool_call>{...}</tool_call> blocks."
+        stub = types.ModuleType("agent.acp_client")
+        stub.ACPClient = FakeACPClient
+        stub._PROMPT_PREAMBLE = (preamble,)
+        saved = sys.modules.get("agent.acp_client")
+        sys.modules["agent.acp_client"] = stub
+        try:
+            rest = "Conversation transcript:" + chr(10) + chr(10) + "User:" + chr(10) + "hello"
+            self.plugin.VibeACPClient()._run_prompt(preamble + chr(10) + chr(10) + rest, timeout_seconds=5)
+        finally:
+            if saved is None:
+                sys.modules.pop("agent.acp_client", None)
+            else:
+                sys.modules["agent.acp_client"] = saved
+        sent = FakeACPClient.prompts[-1]
+        self.assertNotIn("tool_call", sent)
+        self.assertIn("Conversation transcript", sent)
+
+    def test_prompt_survives_when_the_host_changes_its_wording(self):
+        # No matching preamble in the text: the prompt must pass through untouched.
+        text = "User:" + chr(10) + "hello"
+        self.plugin.VibeACPClient()._run_prompt(text, timeout_seconds=5)
+        self.assertEqual(FakeACPClient.prompts[-1], text)
 
     def test_declaration_matches_what_the_host_expects(self):
         self.assertEqual(self.profile.name, "vibe")

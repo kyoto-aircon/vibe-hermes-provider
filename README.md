@@ -123,23 +123,26 @@ skills and plugins — is the lever that actually moves the number.
 
 ## Tool calls
 
-Hermes forwards its whole toolset into the ACP prompt and expects the agent to answer with
-`<tool_call>` blocks. Vibe's harness declares only its own tools and refuses anything else
-client-side, before a request leaves the machine:
+Hermes treats the agent as a model without tools of its own: it forwards its whole toolset
+into the prompt and tells the agent to answer with `<tool_call>` blocks. Vibe is the
+opposite — it declares its own tools and its harness refuses anything else client-side,
+before a request leaves the machine:
 
 ```
-terminal  → InvalidToolCall: unsupported top-level tool "terminal"
+terminal    -> InvalidToolCall: unsupported top-level tool "terminal"
+tool_call   -> InvalidToolCall: unsupported top-level tool "tool_call"
 ```
 
-The model reads the forwarded names as callable, asks for one, and the turn dies with no
-tool run. So this client hands the session no schemas at all — Vibe executes its own tools
-inside the session, which is the whole point of the provider, and the forwarded list could
-only contribute names that cannot work here.
+Those two names are what the forwarded schema list and the `<tool_call>` instruction
+produce: the model asks for a tool that this session never declared, and the turn dies
+with nothing run. So this client neutralises both — no schemas are forwarded, and the
+host's `_PROMPT_PREAMBLE` is stripped from the prompt before it is sent, matched against
+whatever the installed Hermes defines so a wording change just means nothing is stripped.
 
-Verified end to end with the real host class and a schema for `terminal` still in the
-request: the model noted that tool was not wired, used its own shell instead, wrote the
-file it was told to write, and returned plain text with no tool calls and no
-`InvalidToolCall`.
+Vibe then does what this provider exists for: it runs its own tools inside the session and
+answers in text. Verified end to end through the real host class with a `terminal` schema
+still in the request — the agent used its own shell, wrote the file it was told to write,
+and returned plain text with no tool calls and no `InvalidToolCall`.
 
 ## Verify your own billing
 

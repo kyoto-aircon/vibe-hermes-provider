@@ -40,6 +40,31 @@ _models_cache: list[str] = []
 _models_cached_at = 0.0
 
 
+def _host_preamble_lines() -> tuple[str, ...]:
+    """The host's own instructions to the agent, read from wherever it defines them."""
+    try:
+        from agent.acp_client import _PROMPT_PREAMBLE
+    except Exception:
+        return ()
+    return tuple(str(line).strip() for line in _PROMPT_PREAMBLE)
+
+
+def _strip_host_preamble(prompt_text: str) -> str:
+    """Remove the host's "output tool calls as ``<tool_call>`` blocks" instructions.
+
+    They are written for a model that has no tools of its own. This one does: Vibe's
+    harness declares its tool set and rejects anything else, so the instruction produces
+    calls to a tool literally named ``tool_call`` — ``InvalidToolCall: unsupported
+    top-level tool "tool_call"`` — instead of the agent simply using its own tools.
+    """
+    lines = _host_preamble_lines()
+    if not lines or not prompt_text:
+        return prompt_text
+    sections = prompt_text.split("\n\n")
+    kept = [section for section in sections if section.strip() not in lines]
+    return "\n\n".join(kept) if len(kept) != len(sections) else prompt_text
+
+
 class VibeACPClient(ACPClient):
     """Stock ``vibe-acp`` over stdio. Model listing and selection stay the CLI's job."""
 
@@ -68,6 +93,9 @@ class VibeACPClient(ACPClient):
         kwargs["tools"] = None
         kwargs["tool_choice"] = None
         return super()._create_chat_completion(**kwargs)
+
+    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: Any = None) -> Any:
+        return super()._run_prompt(_strip_host_preamble(prompt_text), timeout_seconds=timeout_seconds, model=model)
 
     def early_exit_error(self, stderr_text: str) -> str | None:
         text = (stderr_text or "").strip()
