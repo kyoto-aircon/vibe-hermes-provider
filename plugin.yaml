@@ -1,0 +1,9 @@
+name: mistral-vibe-stock
+kind: model-provider
+version: "0.1.0"
+description: >-
+  Stock Mistral Vibe over ACP: your installed vibe-acp, any Vibe version, any OS.
+  No shim, no version pin, no patching of Vibe's tools or credentials.
+author: kyoto-aircon
+license: MIT
+requires_hermes: ">=0.23.4"
