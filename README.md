@@ -248,6 +248,12 @@ loopback) or `--type oauth` with no browser, which falls back to the device code
 (`mistral-large-4-0`, `zai-glm-5-3`). `mistral-medium-3-5` and `magistral-*` put their
 reasoning inline in the answer text.
 
+**Session titles stay as `@folder:…` / compaction fails with `'list' object has no
+attribute 'strip'`.** The auxiliary api-key chain skips a profile that is not
+`strict_client` and builds a plain OpenAI client, which passes Mistral's typed content
+chunks through raw. The profile sets `strict_client = True`, so auxiliary calls
+(titling, compaction, summaries) go through the Vibe client too.
+
 **429 / 5xx.** Retried twice with backoff, honouring `Retry-After`. Persistent 429s mean
 the account's rate limit, not the plugin.
 
