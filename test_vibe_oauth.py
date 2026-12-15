@@ -87,6 +87,44 @@ class OAuthTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             vibe_oauth._tokens_from_response({"error": "access_denied"}, token_endpoint="https://auth.mistral.ai/token")
 
+    def test_pkce_session_completes_from_the_loopback_callback(self):
+        import socket
+        import threading
+        import urllib.request
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        redirect = f"http://127.0.0.1:{port}/callback"
+        session = vibe_oauth.PKCELoginSession(
+            authorize_endpoint="https://auth.mistral.ai/oauth2/authorize",
+            token_endpoint="https://auth.mistral.ai/token",
+            redirect_uri=redirect,
+        )
+        self.addCleanup(session.close)
+        self.assertIn("code_challenge_method=S256", session.auth_url)
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(session.auth_url).query)["state"][0]
+        with mock.patch.object(vibe_oauth, "exchange_code", return_value={"id_token": "id-3", "expires_in": 60}) as exchange:
+            def hit():
+                urllib.request.urlopen(f"{redirect}?code=abc&state={state}", timeout=5).read()
+            threading.Thread(target=hit, daemon=True).start()
+            tokens = session.wait_for_callback()
+        assert tokens is not None
+        self.assertEqual(tokens["id_token"], "id-3")
+        exchange.assert_called_once()
+
+    def test_pkce_session_submit_code_accepts_a_pasted_url(self):
+        session = vibe_oauth.PKCELoginSession(
+            authorize_endpoint="https://auth.mistral.ai/oauth2/authorize",
+            token_endpoint="https://auth.mistral.ai/token",
+            redirect_uri="http://127.0.0.1:8799/callback",
+        )
+        self.addCleanup(session.close)
+        with mock.patch.object(vibe_oauth, "exchange_code", return_value={"id_token": "id-4"}) as exchange:
+            tokens = session.submit_code("http://127.0.0.1:8799/callback?code=xyz&state=s")
+        self.assertEqual(tokens["id_token"], "id-4")
+        self.assertEqual(exchange.call_args[0][0], "xyz")
+
 
 if __name__ == "__main__":
     unittest.main()

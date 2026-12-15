@@ -161,48 +161,56 @@ def _live_model_ids() -> list[str] | None:
 
 def _oauth_login() -> bool:
     """Browser PKCE sign-in against Vibe's OIDC issuer, tokens saved in Hermes' store."""
-    import http.server
-    import threading
-    import urllib.parse
-
-    metadata = _oauth.discover()
-    verifier, challenge = _oauth.pkce_pair()
-    state = _oauth.secrets.token_urlsafe(16)
-    url = _oauth.authorization_url(state=state, challenge=challenge)
-    result: dict[str, Any] = {}
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-        def do_GET(self) -> None:  # noqa: N802
-            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            result["code"] = (query.get("code") or [""])[0]
-            result["state"] = (query.get("state") or [""])[0]
-            result["error"] = (query.get("error") or [""])[0]
-            body = b"<html><body>Signed in to Vibe for Hermes. You can close this tab.</body></html>"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
-
-    redirect = urllib.parse.urlsplit(_oauth.REDIRECT_URI)
-    server = http.server.HTTPServer((redirect.hostname or "127.0.0.1", redirect.port or 8766), Handler)
+    session = _oauth.PKCELoginSession()
     try:
-        webbrowser.open(url)
-        server.serve_forever(poll_interval=0.2)
+        webbrowser.open(session.auth_url)
+        tokens = session.wait_for_callback()
     finally:
-        server.server_close()
-    if result.get("error") or not result.get("code") or result.get("state") != state:
-        print(f"Vibe sign-in failed: {result.get('error') or 'no code returned'}")
+        session.close()
+    if not tokens:
+        print("Vibe sign-in was cancelled.")
         return False
-    tokens = _oauth.exchange_code(result["code"], verifier, token_endpoint=str(metadata["token_endpoint"]))
-    stored = _oauth._tokens_from_response(tokens, token_endpoint=str(metadata["token_endpoint"]))
-    _oauth.save_tokens(stored)
+    _save_login_tokens(tokens, session)
     print("Signed in to Vibe for Hermes.")
     return True
+
+
+def _save_login_tokens(tokens: dict[str, Any], session: Any = None) -> dict[str, Any]:
+    endpoint = str(getattr(session, "_token_endpoint", "") or tokens.get("token_endpoint") or "")
+    stored = _oauth._tokens_from_response(tokens, token_endpoint=endpoint)
+    _oauth.save_tokens(stored)
+    return {}
+
+
+def _start_pkce_login() -> Any:
+    """Desktop Accounts card: in-app PKCE sign-in, tokens saved in Hermes' auth store."""
+    session = _oauth.PKCELoginSession()
+    return {"session": session, "on_complete": lambda tokens: _save_login_tokens(tokens, session)}
+
+
+def _account_status() -> dict[str, Any]:
+    """The Accounts card's live status: OAuth sign-in, API key, or signed out."""
+    tokens = _oauth.load_tokens()
+    if tokens:
+        return {
+            "logged_in": True, "source": "oauth", "source_label": "Vibe OAuth (Hermes auth store)",
+            "token_preview": "", "expires_at": None,
+            "has_refresh_token": bool(tokens.get("refresh_token")),
+        }
+    if _client.resolve_api_key():
+        return {
+            "logged_in": True, "source": "api_key", "source_label": "Mistral API key",
+            "token_preview": "", "expires_at": None, "has_refresh_token": False,
+        }
+    return {
+        "logged_in": False, "source": "", "source_label": "",
+        "token_preview": "", "expires_at": None, "has_refresh_token": False,
+    }
+
+
+def _disconnect_account(mode: str = "disconnect", sub: Any = None) -> dict[str, Any]:
+    _oauth.clear_tokens()
+    return {"ok": True}
 
 
 def _auth_handler(action: str, args: Any = None) -> bool:
@@ -259,6 +267,19 @@ register_provider(
         base_url=_client.DEFAULT_BASE_URL,
         auth_type="api_key",
         auth_handler=_auth_handler,
+        # Desktop Accounts tab: a card with an in-app PKCE sign-in (Vibe's OIDC issuer).
+        account_card={
+            "name": "Mistral Vibe",
+            "flow": "pkce",
+            "cli_command": "hermes auth add vibe",
+            "docs_url": "https://console.mistral.ai/",
+            "sign_in_label": "Sign in with Vibe",
+            "sign_out_label": "Sign out",
+            "subtitle": "Mistral's API with Vibe's credential and attribution",
+        },
+        account_status=_account_status,
+        start_pkce_login=_start_pkce_login,
+        disconnect_account=_disconnect_account,
         supports_health_check=True,
         supports_vision=True,
         supports_streaming=True,

@@ -199,6 +199,38 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertTrue(callable(self.profile.auth_handler))
         self.assertEqual(tuple(self.profile.fallback_models), ())
 
+    def test_accounts_card_is_declared_for_the_desktop_providers_page(self):
+        card = self.profile.account_card
+        self.assertEqual(card["flow"], "pkce")
+        self.assertTrue(card["cli_command"])
+        self.assertTrue(callable(self.profile.start_pkce_login))
+        self.assertTrue(callable(self.profile.account_status))
+        self.assertTrue(callable(self.profile.disconnect_account))
+
+    def test_account_status_reports_oauth_then_api_key_then_signed_out(self):
+        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value={"id_token": "i", "refresh_token": "r"}):
+            status = self.profile.account_status()
+        self.assertTrue(status["logged_in"])
+        self.assertEqual(status["source"], "oauth")
+        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value=None), \
+             mock.patch.object(self.plugin._client, "resolve_api_key", return_value="k"):
+            status = self.profile.account_status()
+        self.assertEqual(status["source"], "api_key")
+        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value=None), \
+             mock.patch.object(self.plugin._client, "resolve_api_key", return_value=""):
+            self.assertFalse(self.profile.account_status()["logged_in"])
+
+    def test_start_pkce_login_saves_tokens_on_complete(self):
+        with mock.patch.object(self.plugin._oauth, "PKCELoginSession") as session_cls, \
+             mock.patch.object(self.plugin._oauth, "_tokens_from_response", return_value={"id_token": "i"}) as convert, \
+             mock.patch.object(self.plugin._oauth, "save_tokens") as save:
+            session_cls.return_value._token_endpoint = "https://auth.mistral.ai/token"
+            started = self.profile.start_pkce_login()
+            started["on_complete"]({"id_token": "i", "expires_in": 60})
+        save.assert_called_once()
+        convert.assert_called_once()
+        self.assertIs(started["session"], session_cls.return_value)
+
     def test_auth_handler_owns_logout_and_status(self):
         with mock.patch.object(self.plugin._oauth, "clear_tokens") as clear:
             self.assertTrue(self.plugin._auth_handler("logout"))

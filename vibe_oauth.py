@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.server
 import json
 import os
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -294,3 +296,125 @@ def bearer_token(*, force_refresh: bool = False) -> str:
             except Exception:
                 pass
     return str(tokens.get("id_token") or tokens.get("access_token") or "")
+
+
+class PKCELoginSession:
+    """One in-flight browser sign-in: loopback listener + code exchange.
+
+    Implements Hermes' ``PKCESession`` protocol (``auth_url``, ``expires_in``,
+    ``poll_interval``, ``wait_for_callback``, ``submit_code``, ``close``) so the Desktop
+    Accounts card can run the whole sign-in in-app.
+    """
+
+    expires_in = 600
+    poll_interval = 2
+
+    def __init__(
+        self,
+        *,
+        authorize_endpoint: str | None = None,
+        token_endpoint: str | None = None,
+        redirect_uri: str = REDIRECT_URI,
+        client_id: str = CLIENT_ID,
+    ) -> None:
+        self._verifier, challenge = pkce_pair()
+        self._state = secrets.token_urlsafe(16)
+        self._client_id = client_id
+        self._redirect_uri = redirect_uri
+        self._token_endpoint = token_endpoint or str(discover().get("token_endpoint") or "")
+        self.auth_url = authorization_url(
+            state=self._state, challenge=challenge, authorize_endpoint=authorize_endpoint,
+            redirect_uri=redirect_uri, client_id=client_id,
+        )
+        self._result: dict[str, str] | None = None
+        self._exchanged = False
+        self._lock = threading.Lock()
+        self._server: http.server.HTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._start_listener()
+
+    def _start_listener(self) -> None:
+        parsed = urllib.parse.urlsplit(self._redirect_uri)
+        host, port = parsed.hostname or "127.0.0.1", parsed.port or 8766
+        session = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                session._result = {
+                    "code": (query.get("code") or [""])[0],
+                    "state": (query.get("state") or [""])[0],
+                    "error": (query.get("error") or [""])[0],
+                }
+                body = b"<html><body>Signed in to Vibe for Hermes. You can close this tab.</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        try:
+            self._server = http.server.HTTPServer((host, port), Handler)
+        except OSError:
+            self._server = None  # port busy: the pasted-code path still works
+            return
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True
+        )
+        self._thread.start()
+
+    def _exchange(self, code: str) -> dict[str, Any]:
+        with self._lock:
+            if self._exchanged:
+                raise RuntimeError("oauth_already_exchanged")
+            self._exchanged = True
+        result = exchange_code(
+            code, self._verifier, token_endpoint=self._token_endpoint,
+            client_id=self._client_id, redirect_uri=self._redirect_uri,
+        )
+        if result.get("error"):
+            raise RuntimeError(
+                f"Vibe sign-in failed: {result['error']}: {result.get('error_description', '')}".strip()
+            )
+        return result
+
+    def wait_for_callback(self, *, cancelled: Any = None) -> dict[str, Any] | None:
+        deadline = time.monotonic() + self.expires_in
+        while time.monotonic() < deadline:
+            if callable(cancelled) and cancelled():
+                return None
+            if self._result is not None:
+                break
+            time.sleep(0.2)
+        else:
+            raise TimeoutError("Timed out waiting for the Vibe sign-in callback.")
+        result = self._result
+        if result.get("error"):
+            raise RuntimeError(f"Vibe sign-in failed: {result['error']}")
+        if not result.get("code"):
+            raise RuntimeError("Vibe sign-in returned no code.")
+        if result.get("state") and result["state"] != self._state:
+            raise RuntimeError("Vibe sign-in state mismatch.")
+        return self._exchange(result["code"])
+
+    def submit_code(self, raw_code_or_url: str) -> dict[str, Any]:
+        text = str(raw_code_or_url or "").strip()
+        code = text
+        if "code=" in text:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(text).query)
+            code = (query.get("code") or [""])[0]
+        if not code:
+            raise RuntimeError("No authorization code in the pasted value.")
+        return self._exchange(code)
+
+    def close(self) -> None:
+        server, self._server = self._server, None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
