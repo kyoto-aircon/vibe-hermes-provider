@@ -62,6 +62,13 @@ direct mode it does not need the Vibe CLI installed at all. Lookup order:
 3. A Vibe OIDC sign-in (ID token) stored in Hermes' auth store
 4. `MISTRAL_API_KEY` in the environment
 
+**Why the order matters.** The Vibe allowance is roughly 10× the API allowance, and
+`MISTRAL_API_KEY` is the ordinary Mistral API key. Hermes resolves an `api_key`
+provider from `.env` / `MISTRAL_API_KEY` and hands that key to the client, so the
+plugin drops the host's key whenever a Vibe-native credential (1–3) exists — the Vibe
+key always wins. `hermes auth status vibe` names the credential in use and its last
+four characters, so you can tell at a glance which bucket you are on.
+
 ### Two sign-ins
 
 ```sh

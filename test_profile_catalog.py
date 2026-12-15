@@ -141,6 +141,28 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertIsInstance(client, self.plugin._client.VibeClient)
         self.assertEqual(client.base_url, self.plugin._client.DEFAULT_BASE_URL)
 
+    def test_host_api_key_is_dropped_when_a_vibe_native_credential_exists(self):
+        # Hermes resolves an api_key provider from .env / MISTRAL_API_KEY, which is the
+        # ordinary API key and draws on the smaller API allowance.
+        with mock.patch.object(self.plugin._client, "vibe_native_key", return_value="vibe-key"):
+            client = self.profile.create_client(api_key="plain-api-key", base_url="https://api.mistral.ai/v1")
+        self.assertIsNone(client._api_key)
+
+    def test_host_api_key_is_kept_when_it_is_the_only_credential(self):
+        with mock.patch.object(self.plugin._client, "vibe_native_key", return_value=""):
+            client = self.profile.create_client(api_key="plain-api-key", base_url="https://api.mistral.ai/v1")
+        self.assertEqual(client._api_key, "plain-api-key")
+
+    def test_credential_source_names_what_would_be_used(self):
+        with mock.patch.object(self.plugin, "_settings", return_value={}), \
+             mock.patch.object(self.plugin._oauth, "load_console_key", return_value="vibe-key"), \
+             mock.patch.object(self.plugin._oauth, "load_tokens", return_value={"id_token": "i"}):
+            label, key = self.plugin._credential_source()
+        self.assertEqual(label, "Vibe API key (console sign-in)")
+        self.assertEqual(key, "vibe-key")
+        with mock.patch.object(self.plugin, "_settings", return_value={"api_key": "setting-key"}):
+            self.assertEqual(self.plugin._credential_source(), ("plugin api_key setting", "setting-key"))
+
     def test_acp_mode_returns_the_acp_client(self):
         with mock.patch.object(self.plugin, "_mode", return_value="acp"):
             client = self.profile.create_client(command="stale", args=["--x"], model="m")

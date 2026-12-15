@@ -284,6 +284,21 @@ def _start_pkce_login() -> Any:
     return {"session": session, "on_complete": lambda result: _save_console_key(result)}
 
 
+def _credential_source() -> tuple[str, str]:
+    """Which credential would be used right now, and its value. Empty when signed out."""
+    settings = _settings()
+    if str(settings.get("api_key") or "").strip():
+        return "plugin api_key setting", str(settings["api_key"]).strip()
+    if key := _oauth.load_console_key():
+        return "Vibe API key (console sign-in)", key
+    if tokens := _oauth.load_tokens():
+        return "Vibe OIDC sign-in (ID token)", str(tokens.get("id_token") or tokens.get("access_token") or "")
+    env = str(_client.os.getenv(_client.ENV_KEY, "") or "").strip()
+    if env:
+        return f"{_client.ENV_KEY} environment", env
+    return "", ""
+
+
 def _account_status() -> dict[str, Any]:
     """The Accounts card's live status: console key, OAuth sign-in, API key, or signed out."""
     if _oauth.load_console_key():
@@ -323,10 +338,10 @@ def _auth_handler(action: str, args: Any = None) -> bool:
         print("Signed out of Vibe for Hermes.")
         return True
     if action == "status":
-        if _oauth.load_console_key():
-            print("Vibe: signed in (Vibe API key from the console sign-in)")
-        elif _oauth.load_tokens():
-            print("Vibe: signed in (OAuth)")
+        label, key = _credential_source()
+        if key:
+            tail = f"…{key[-4:]}" if len(key) > 8 else ""
+            print(f"Vibe: signed in — {label} {tail}".rstrip())
         else:
             print("Vibe: not signed in")
         return True
@@ -347,6 +362,12 @@ class VibeProfile(ProviderProfile):
             client_kwargs.pop(key, None)
         if _mode() == "acp":
             return VibeACPClient(**client_kwargs)
+        # Hermes resolves an api_key provider from ``.env`` / ``MISTRAL_API_KEY`` — the
+        # ordinary Mistral API key, which draws on the much smaller API allowance. When a
+        # Vibe-native credential exists (plugin setting, console Vibe API key, OIDC ID
+        # token) it must win, so drop the host's key and let the client resolve its own.
+        if _client.vibe_native_key():
+            client_kwargs.pop("api_key", None)
         return _client.VibeClient(**client_kwargs)
 
     def fetch_models(

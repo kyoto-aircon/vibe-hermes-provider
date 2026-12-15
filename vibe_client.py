@@ -186,6 +186,29 @@ def plugin_settings() -> dict[str, Any]:
     return settings if isinstance(settings, dict) else {}
 
 
+def vibe_native_key(settings: dict[str, Any] | None = None) -> str:
+    """The Vibe-native credentials only: the plugin's key setting, the console Vibe API
+    key, then the OIDC ID token. Empty when the only credential is the environment's."""
+    settings = plugin_settings() if settings is None else settings
+    key = str((settings or {}).get("api_key") or "").strip()
+    if key:
+        return key
+    try:
+        oauth = _sibling("vibe_oauth")
+    except Exception:
+        return ""
+    try:
+        console_key = oauth.load_console_key()
+    except Exception:
+        console_key = ""
+    if console_key:
+        return console_key
+    try:
+        return oauth.bearer_token()
+    except Exception:
+        return ""
+
+
 def resolve_api_key(settings: dict[str, Any] | None = None) -> str:
     """The Hermes-local credential, in order of how Vibe-native it is.
 
@@ -194,28 +217,7 @@ def resolve_api_key(settings: dict[str, Any] | None = None) -> str:
     3. the Vibe OIDC sign-in's ID token
     4. ``MISTRAL_API_KEY`` in the environment
     """
-    settings = plugin_settings() if settings is None else settings
-    key = str((settings or {}).get("api_key") or "").strip()
-    if key:
-        return key
-    try:
-        oauth = _sibling("vibe_oauth")
-    except Exception:
-        oauth = None
-    if oauth is not None:
-        try:
-            console_key = oauth.load_console_key()
-        except Exception:
-            console_key = ""
-        if console_key:
-            return console_key
-        try:
-            token = oauth.bearer_token()
-        except Exception:
-            token = ""
-        if token:
-            return token
-    return os.getenv(ENV_KEY, "").strip()
+    return vibe_native_key(settings) or os.getenv(ENV_KEY, "").strip()
 
 
 def _effective_timeout(timeout: Any, default: float = 900.0) -> float:
