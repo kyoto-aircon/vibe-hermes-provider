@@ -1,0 +1,206 @@
+"""The mini Vibe client against a local HTTP stub: request shape, SSE, tool calls, usage."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import vibe_client  # noqa: E402
+
+
+class _Stub:
+    """A tiny Mistral-shaped server: records requests, replays a scripted response."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.status = 200
+        self.body = b""
+        self.sse: list[bytes] = []
+        self.models: list[dict] = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("content-length") or 0)
+                raw = self.rfile.read(length)
+                stub.requests.append(
+                    {"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": json.loads(raw)}
+                )
+                if stub.status != 200:
+                    self.send_response(stub.status)
+                    self.send_header("content-type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(stub.body)
+                    return
+                if stub.sse:
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.end_headers()
+                    for line in stub.sse:
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(stub.body)
+
+            def do_GET(self):  # noqa: N802
+                stub.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": None})
+                payload = json.dumps({"data": stub.models}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _sse(obj: dict) -> bytes:
+    return ("data: " + json.dumps(obj) + "\n\n").encode()
+
+
+class VibeClientTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stub = _Stub()
+        self.addCleanup(self.stub.close)
+
+    def _client(self, **kwargs) -> vibe_client.VibeClient:
+        kwargs.setdefault("api_key", "test-key")
+        return vibe_client.VibeClient(base_url=self.stub.base_url, **kwargs)
+
+    def test_request_carries_vibe_headers_and_metadata(self):
+        self.stub.body = json.dumps(
+            {"model": "m", "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}
+        ).encode()
+        client = self._client()
+        client.chat.completions.create(
+            model="m",
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[{"type": "function", "function": {"name": "todo"}}],
+            tool_choice="auto",
+            reasoning_effort="high",
+        )
+        request = self.stub.requests[-1]
+        self.assertEqual(request["path"], "/v1/chat/completions")
+        headers = request["headers"]
+        self.assertEqual(headers["authorization"], "Bearer test-key")
+        self.assertTrue(headers["user-agent"].startswith("mistral-client-python/Mistral-Vibe/"))
+        self.assertEqual(headers["x-affinity"], client.session_id)
+        body = request["body"]
+        self.assertEqual(body["model"], "m")
+        self.assertEqual(body["tools"][0]["function"]["name"], "todo")
+        self.assertEqual(body["tool_choice"], "auto")
+        self.assertEqual(body["reasoning_effort"], "high")
+        metadata = body["metadata"]
+        self.assertEqual(metadata["call_source"], "vibe_code")
+        self.assertEqual(metadata["client_name"], "vibe_programmatic")
+        self.assertEqual(metadata["agent_entrypoint"], "programmatic")
+        self.assertEqual(metadata["session_id"], client.session_id)
+        self.assertTrue(metadata["message_id"])
+
+    def test_stream_assembles_text_and_tool_call_deltas(self):
+        self.stub.sse = [
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"content": "lo"}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function", "function": {"name": "todo", "arguments": "{\"action\":"}}]}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "\"read\"}"}}]}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                  "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                            "prompt_tokens_details": {"cached_tokens": 4}}}),
+            b"data: [DONE]\n\n",
+        ]
+        chunks = list(self._client().chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}], stream=True))
+        text = "".join(c.choices[0].delta.content or "" for c in chunks if c.choices)
+        self.assertEqual(text, "Hello")
+        calls = [tc for c in chunks if c.choices and c.choices[0].delta.tool_calls for tc in c.choices[0].delta.tool_calls]
+        self.assertEqual(calls[0].id, "call_1")
+        self.assertEqual(calls[0].function.name, "todo")
+        arguments = "".join(tc.function.arguments or "" for tc in calls)
+        self.assertEqual(json.loads(arguments), {"action": "read"})
+        self.assertEqual(chunks[-1].choices[0].finish_reason, "tool_calls")
+        self.assertEqual(chunks[-1].usage.prompt_tokens, 12)
+        self.assertEqual(chunks[-1].usage.prompt_tokens_details.cached_tokens, 4)
+
+    def test_stream_without_done_or_finish_raises(self):
+        self.stub.sse = [_sse({"model": "m", "choices": [{"index": 0, "delta": {"content": "partial"}}]})]
+        with self.assertRaises(vibe_client.VibeAPIError):
+            list(self._client().chat.completions.create(model="m", messages=[], stream=True))
+
+    def test_non_stream_completion_shape(self):
+        self.stub.body = json.dumps(
+            {
+                "model": "m",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {"id": "call_9", "type": "function", "function": {"name": "todo", "arguments": "{\"action\":\"read\"}"}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            }
+        ).encode()
+        completion = self._client().chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+        message = completion.choices[0].message
+        self.assertEqual(message.tool_calls[0].function.name, "todo")
+        self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
+        self.assertEqual(completion.usage.total_tokens, 7)
+
+    def test_401_raises_auth_error_with_hint(self):
+        self.stub.status = 401
+        self.stub.body = b'{"message": "Unauthorized"}'
+        with self.assertRaises(vibe_client.VibeAuthError) as caught:
+            self._client().chat.completions.create(model="m", messages=[])
+        self.assertIn("MISTRAL_API_KEY", str(caught.exception))
+
+    def test_missing_credential_raises_hint_not_traceback(self):
+        with mock.patch.object(vibe_client, "resolve_api_key", return_value=""):
+            client = vibe_client.VibeClient(base_url=self.stub.base_url)
+            with self.assertRaises(vibe_client.VibeAuthError) as caught:
+                client.chat.completions.create(model="m", messages=[])
+        self.assertIn("hermes auth add vibe", str(caught.exception))
+
+    def test_list_models_reads_the_catalog(self):
+        self.stub.models = [{"id": "mistral-large-4-0"}, {"id": "zai-glm-5-3"}]
+        self.assertEqual(self._client().list_models(), ["mistral-large-4-0", "zai-glm-5-3"])
+        self.assertEqual(self.stub.requests[-1]["path"], "/v1/models")
+
+    def test_resolve_api_key_order(self):
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
+            self.assertEqual(vibe_client.resolve_api_key({"api_key": "setting-key"}), "setting-key")
+            with mock.patch.object(vibe_client, "_sibling") as sibling:
+                sibling.return_value.bearer_token.return_value = "oauth-token"
+                self.assertEqual(vibe_client.resolve_api_key({}), "oauth-token")
+            with mock.patch.object(vibe_client, "_sibling", side_effect=ImportError):
+                self.assertEqual(vibe_client.resolve_api_key({}), "env-key")
+
+
+if __name__ == "__main__":
+    unittest.main()

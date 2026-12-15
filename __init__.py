@@ -1,15 +1,25 @@
-"""Mistral Vibe over ACP: your installed ``vibe-acp``, any OS, any Vibe release.
+"""Mistral Vibe for Hermes Agent: a model provider that speaks Mistral's API the way
+Vibe's CLI does, with Hermes' own loop, tools, approvals and compaction.
 
-Hermes keeps approvals, tools and display; Vibe runs its own agent loop and its own
-model calls, which is the shape Mistral's allowance carve-out describes ("Mistral
-harnesses via ACP with third-party tools"). Nothing here patches Vibe, pins a version,
-disables Vibe's tools, or touches its credentials: the subprocess signs in as itself.
+Default mode (``direct``): a stdlib-only client (``vibe_client.py``) posts Hermes'
+OpenAI-shaped request to ``api.mistral.ai/v1/chat/completions`` with Vibe's credential
+and Vibe's attribution (the headers and ``metadata`` block captured from a real
+``vibe -p`` request), and turns the SSE stream back into OpenAI chunks. No subprocess,
+no Vibe session, no Vibe state touched.
+
+Credential is Hermes-local: the plugin's own API key setting, a Vibe OAuth sign-in
+stored in Hermes' auth store (``vibe_oauth.py``), or ``MISTRAL_API_KEY``.
+
+Fallback mode (``acp``): the original stock ``vibe-acp`` over stdio, for anyone who
+wants the CLI to be the agent.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import sys
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -20,15 +30,21 @@ from providers.base import ProviderProfile
 
 def _load_sibling(name: str):
     """Plugin directories are imported as loose modules, not as a package."""
-    spec = importlib.util.spec_from_file_location(f"{__name__}.{name}", Path(__file__).with_name(f"{name}.py"))
+    key = f"{__name__}.{name}"
+    if (cached := sys.modules.get(key)) is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name(f"{name}.py"))
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {name}.py next to this plugin")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
     spec.loader.exec_module(module)
     return module
 
 
 _bin = _load_sibling("vibe_binary")
+_client = _load_sibling("vibe_client")
+_oauth = _load_sibling("vibe_oauth")
 
 _AUTH_TOKENS = (
     "sign in", "sign-in", "signin", "log in", "login", "unauthorised", "unauthorized",
@@ -38,6 +54,17 @@ _AUTH_TOKENS = (
 _MODELS_TTL_SECONDS = 60.0
 _models_cache: list[str] = []
 _models_cached_at = 0.0
+
+
+def _settings() -> dict[str, Any]:
+    return _client.plugin_settings()
+
+
+def _mode() -> str:
+    return str(_settings().get("mode") or "direct").strip().lower()
+
+
+# ── ACP fallback ──────────────────────────────────────────────────────────────
 
 
 def _host_preamble_lines() -> tuple[str, ...]:
@@ -107,18 +134,24 @@ class VibeACPClient(ACPClient):
         return None
 
 
+# ── direct mode ───────────────────────────────────────────────────────────────
+
+
 def _live_model_ids() -> list[str] | None:
-    """The ids the installed CLI offers right now, briefly cached. Nothing is pinned.
+    """The ids the account offers right now, briefly cached. Nothing is pinned.
 
     Two seams ask for the same list inside one process: the picker's ``fetch_models`` and
-    the setup flow's ``discover_models``. The cache keeps that to one subprocess spawn,
-    and the short lifetime means a Vibe upgrade with new ids shows up a minute later.
+    the setup flow's ``discover_models``. The cache keeps that to one request, and the
+    short lifetime means a new model shows up a minute later.
     """
     global _models_cache, _models_cached_at
     if _models_cache and time.monotonic() - _models_cached_at < _MODELS_TTL_SECONDS:
         return list(_models_cache)
     try:
-        ids = list(VibeACPClient().list_models())
+        if _mode() == "acp":
+            ids = list(VibeACPClient().list_models())
+        else:
+            ids = list(_client.VibeClient().list_models())
     except Exception:
         return None
     if ids:
@@ -126,13 +159,74 @@ def _live_model_ids() -> list[str] | None:
     return ids or None
 
 
+def _oauth_login() -> bool:
+    """Browser PKCE sign-in against Vibe's OIDC issuer, tokens saved in Hermes' store."""
+    import http.server
+    import threading
+    import urllib.parse
+
+    metadata = _oauth.discover()
+    verifier, challenge = _oauth.pkce_pair()
+    state = _oauth.secrets.token_urlsafe(16)
+    url = _oauth.authorization_url(state=state, challenge=challenge)
+    result: dict[str, Any] = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            result["code"] = (query.get("code") or [""])[0]
+            result["state"] = (query.get("state") or [""])[0]
+            result["error"] = (query.get("error") or [""])[0]
+            body = b"<html><body>Signed in to Vibe for Hermes. You can close this tab.</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    redirect = urllib.parse.urlsplit(_oauth.REDIRECT_URI)
+    server = http.server.HTTPServer((redirect.hostname or "127.0.0.1", redirect.port or 8766), Handler)
+    try:
+        webbrowser.open(url)
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+    if result.get("error") or not result.get("code") or result.get("state") != state:
+        print(f"Vibe sign-in failed: {result.get('error') or 'no code returned'}")
+        return False
+    tokens = _oauth.exchange_code(result["code"], verifier, token_endpoint=str(metadata["token_endpoint"]))
+    stored = _oauth._tokens_from_response(tokens, token_endpoint=str(metadata["token_endpoint"]))
+    _oauth.save_tokens(stored)
+    print("Signed in to Vibe for Hermes.")
+    return True
+
+
+def _auth_handler(action: str, args: Any = None) -> bool:
+    """``hermes auth add|status|logout vibe`` — the plugin owns these."""
+    if action == "logout":
+        _oauth.clear_tokens()
+        print("Signed out of Vibe for Hermes.")
+        return True
+    if action == "status":
+        tokens = _oauth.load_tokens()
+        print("Vibe: signed in (OAuth)" if tokens else "Vibe: not signed in")
+        return True
+    if action == "add":
+        return _oauth_login()
+    return False
+
+
 class VibeProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
-        # The core resolves process_command/process_args for us; dropping them here lets
-        # the client discover the binary itself on every spawn. Everything else passes.
         for key in ("command", "args", "acp_command", "acp_args"):
             client_kwargs.pop(key, None)
-        return VibeACPClient(**client_kwargs)
+        if _mode() == "acp":
+            return VibeACPClient(**client_kwargs)
+        return _client.VibeClient(**client_kwargs)
 
     def fetch_models(
         self,
@@ -141,15 +235,11 @@ class VibeProfile(ProviderProfile):
         base_url: str | None = None,
         timeout: float = 8.0,
     ) -> list[str] | None:
-        """The model list ``/model`` and the Desktop picker read for an ACP provider.
-
-        The base implementation would GET ``acp://mistral-vibe/models``; there is no such
-        endpoint, so without this override the provider row is registered but lists nothing.
-        """
+        """The model list ``/model`` and the Desktop picker read for this provider."""
         return _live_model_ids()
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
-        """The CLI's own picker, read from a throwaway session. No prompt is sent."""
+        """The account's own picker. No prompt is sent."""
         ids = _live_model_ids()
         if not ids:
             return None
@@ -163,21 +253,19 @@ register_provider(
         aliases=("vibe-acp", "mistral-vibe", "mistral-vibe-stock", "vibe-stock"),
         api_mode="chat_completions",
         display_name="Mistral Vibe",
-        description="Your installed vibe-acp over ACP: any Vibe version, any OS, no shim.",
+        description="Mistral's API with Vibe's credential and attribution: Hermes' loop, tools and context.",
         signup_url="https://console.mistral.ai/",
-        env_vars=(),
-        base_url=VibeACPClient.marker_base_url,
-        auth_type="external_process",
-        # Discovered at registration on whatever machine is loading the plugin, so the source
-        # carries no path. A binary outside PATH (uv tool shims, pip --user) still counts as
-        # configured; create_client re-discovers on every spawn, so a moved or upgraded
-        # binary is picked up instead of being frozen for the life of the process.
+        env_vars=("MISTRAL_API_KEY",),
+        base_url=_client.DEFAULT_BASE_URL,
+        auth_type="api_key",
+        auth_handler=_auth_handler,
+        supports_health_check=True,
+        supports_vision=True,
+        supports_streaming=True,
+        # ACP fallback (settings.mode = "acp") still resolves the binary per spawn.
         process_command=_bin.find_vibe_acp() or _bin.BIN_NAME,
         process_command_env_vars=(_bin.ENV_OVERRIDE,),
         process_args=(),
         login_args=("--setup",),
-        supports_health_check=False,
-        supports_vision=False,
-        supports_streaming=True,
     )
 )

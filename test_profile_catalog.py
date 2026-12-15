@@ -1,11 +1,7 @@
-"""The model-list seam the ``/model`` picker and the Desktop list actually read.
+"""The model-list seam the ``/model`` picker and the Desktop list actually read, plus the
+profile wiring: direct mode by default, the ACP client behind ``settings.mode = "acp"``.
 
-``hermes_cli.models._profile_live_catalog`` calls ``profile.fetch_models()`` for an
-``external_process`` provider and merges the result with ``fallback_models``. The base
-implementation GETs ``<base_url>/models``; for an ACP provider that is
-``acp://mistral-vibe/models``, which does not exist — so without an override the provider
-registers fine and lists nothing. That was a real bug here, hence these tests: they run
-against stub host modules, so they need no Hermes install.
+Runs against stub host modules, so it needs no Hermes install.
 """
 
 from __future__ import annotations
@@ -15,6 +11,7 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -105,34 +102,55 @@ class CatalogSeamTest(unittest.TestCase):
         self.plugin, registered = _load_plugin()
         self.assertEqual(len(registered), 1)
         self.profile = registered[0]
+        self.plugin._models_cache = []
+        self.plugin._models_cached_at = 0.0
 
-    def test_picker_reads_the_live_ids(self):
-        # This is the assertion the empty Desktop picker would have failed.
-        self.assertEqual(self.profile.fetch_models(), ["alpha", "beta"])
+    def _direct(self, ids=("alpha", "beta")):
+        client = mock.Mock()
+        client.list_models.return_value = list(ids)
+        return mock.patch.object(self.plugin._client, "VibeClient", return_value=client)
+
+    def test_picker_reads_the_live_ids_in_direct_mode(self):
+        with self._direct():
+            self.assertEqual(self.profile.fetch_models(), ["alpha", "beta"])
 
     def test_setup_flow_shares_the_same_read(self):
-        self.profile.fetch_models()
-        rows = self.profile.discover_models()
+        with self._direct() as factory:
+            self.profile.fetch_models()
+            rows = self.profile.discover_models()
         self.assertEqual([row["id"] for row in rows], ["alpha", "beta"])
-        self.assertEqual(FakeACPClient.spawns, 1)
+        self.assertEqual(factory.call_count, 1)
 
-    def test_cache_expires_so_an_upgrade_is_seen(self):
-        self.profile.fetch_models()
-        self.plugin._models_cached_at -= self.plugin._MODELS_TTL_SECONDS + 1
-        FakeACPClient.ids = ("alpha", "beta", "gamma")
-        self.assertEqual(self.profile.fetch_models(), ["alpha", "beta", "gamma"])
-        self.assertEqual(FakeACPClient.spawns, 2)
+    def test_cache_expires_so_a_new_model_is_seen(self):
+        with self._direct() as factory:
+            self.profile.fetch_models()
+            self.plugin._models_cached_at -= self.plugin._MODELS_TTL_SECONDS + 1
+            factory.return_value.list_models.return_value = ["alpha", "beta", "gamma"]
+            self.assertEqual(self.profile.fetch_models(), ["alpha", "beta", "gamma"])
+        self.assertEqual(factory.call_count, 2)
 
-    def test_a_failing_cli_degrades_to_no_rows_not_an_exception(self):
-        FakeACPClient.fail = True
-        self.assertIsNone(self.profile.fetch_models())
-        self.assertIsNone(self.profile.discover_models())
+    def test_a_failing_client_degrades_to_no_rows_not_an_exception(self):
+        with mock.patch.object(self.plugin._client, "VibeClient", side_effect=RuntimeError("no key")):
+            self.assertIsNone(self.profile.fetch_models())
+            self.assertIsNone(self.profile.discover_models())
 
-    def test_client_drops_host_resolved_command_so_it_can_rediscover(self):
+    def test_default_client_is_direct_and_drops_host_command(self):
         client = self.profile.create_client(command="stale", args=["--x"], model="m")
+        self.assertIsInstance(client, self.plugin._client.VibeClient)
+        self.assertEqual(client.base_url, self.plugin._client.DEFAULT_BASE_URL)
+
+    def test_acp_mode_returns_the_acp_client(self):
+        with mock.patch.object(self.plugin, "_mode", return_value="acp"):
+            client = self.profile.create_client(command="stale", args=["--x"], model="m")
+        self.assertIsInstance(client, self.plugin.VibeACPClient)
         self.assertEqual(client.kwargs, {"model": "m"})
 
-    def test_host_tool_schemas_never_reach_the_prompt(self):
+    def test_acp_picker_still_reads_the_cli(self):
+        with mock.patch.object(self.plugin, "_mode", return_value="acp"):
+            self.assertEqual(self.profile.fetch_models(), ["alpha", "beta"])
+        self.assertEqual(FakeACPClient.spawns, 1)
+
+    def test_host_tool_schemas_never_reach_the_acp_prompt(self):
         # A forwarded name like "terminal" is what the harness refuses as
         # InvalidToolCall: unsupported top-level tool "terminal".
         client = self.plugin.VibeACPClient()
@@ -148,10 +166,7 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertIsNone(call["tool_choice"])
         self.assertEqual(call["model"], "m")
 
-    def test_host_tool_call_instructions_are_stripped_from_the_prompt(self):
-        # Hermes tells the agent to answer in <tool_call> blocks; Vibe then calls a tool
-        # named "tool_call", which its harness refuses. Keep the transcript, drop the
-        # instruction.
+    def test_host_tool_call_instructions_are_stripped_from_the_acp_prompt(self):
         preamble = "Emit tool calls as <tool_call>{...}</tool_call> blocks."
         stub = types.ModuleType("agent.acp_client")
         stub.ACPClient = FakeACPClient
@@ -171,16 +186,26 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertIn("Conversation transcript", sent)
 
     def test_prompt_survives_when_the_host_changes_its_wording(self):
-        # No matching preamble in the text: the prompt must pass through untouched.
         text = "User:" + chr(10) + "hello"
         self.plugin.VibeACPClient()._run_prompt(text, timeout_seconds=5)
         self.assertEqual(FakeACPClient.prompts[-1], text)
 
     def test_declaration_matches_what_the_host_expects(self):
         self.assertEqual(self.profile.name, "vibe")
-        self.assertEqual(self.profile.auth_type, "external_process")
-        self.assertTrue(self.profile.process_command)
+        self.assertEqual(self.profile.auth_type, "api_key")
+        self.assertEqual(self.profile.base_url, "https://api.mistral.ai/v1")
+        self.assertEqual(tuple(self.profile.env_vars), ("MISTRAL_API_KEY",))
+        self.assertTrue(self.profile.supports_vision)
+        self.assertTrue(callable(self.profile.auth_handler))
         self.assertEqual(tuple(self.profile.fallback_models), ())
+
+    def test_auth_handler_owns_logout_and_status(self):
+        with mock.patch.object(self.plugin._oauth, "clear_tokens") as clear:
+            self.assertTrue(self.plugin._auth_handler("logout"))
+        clear.assert_called_once()
+        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value=None):
+            self.assertTrue(self.plugin._auth_handler("status"))
+        self.assertFalse(self.plugin._auth_handler("refresh"))
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 name: hermes-vibe
 kind: model-provider
-version: "0.4.1"
+version: "0.5.0"
 description: >-
-  Mistral Vibe for Hermes Agent over ACP: your installed vibe-acp, any Vibe
-  version, any OS. No shim, no version pin, no patching of Vibe's tools or
-  credentials.
+  Mistral Vibe for Hermes Agent: Mistral's API with Vibe's credential and
+  attribution, so Hermes keeps its loop, tools and context. Direct mode by
+  default; stock vibe-acp over ACP as a fallback.
 author: kyoto-aircon
 license: MIT
 requires_hermes: ">=0.23.4"

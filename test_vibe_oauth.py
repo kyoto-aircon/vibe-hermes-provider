@@ -1,0 +1,92 @@
+"""Vibe OAuth: PKCE, the registration values, token store, refresh, bearer token."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import pathlib
+import sys
+import tempfile
+import time
+import unittest
+import urllib.parse
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import vibe_oauth  # noqa: E402
+
+
+class OAuthTest(unittest.TestCase):
+    def test_pkce_challenge_is_s256_of_verifier(self):
+        verifier, challenge = vibe_oauth.pkce_pair()
+        expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+        self.assertEqual(challenge, expected)
+        self.assertGreaterEqual(len(verifier), 43)
+
+    def test_authorization_url_carries_the_vibe_registration(self):
+        url = vibe_oauth.authorization_url(
+            state="st", challenge="ch", authorize_endpoint="https://auth.mistral.ai/oauth2/authorize"
+        )
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        self.assertEqual(query["client_id"], ["829da7e7-628f-4795-829a-8cca609c76d4"])
+        self.assertEqual(query["audience"], ["https://api.mistral.ai"])
+        self.assertEqual(query["redirect_uri"], ["http://127.0.0.1:8766/callback"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(query["scope"], ["openid offline_access email profile"])
+        self.assertEqual(query["state"], ["st"])
+
+    def test_token_store_round_trip_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict("os.environ", {"HERMES_HOME": tmp}, clear=False):
+                with mock.patch.dict(sys.modules, {"hermes_cli": None, "hermes_cli.auth": None}):
+                    self.assertIsNone(vibe_oauth.load_tokens())
+                    tokens = {"id_token": "id-1", "refresh_token": "r-1", "expires_at": time.time() + 3600}
+                    vibe_oauth.save_tokens(tokens)
+                    self.assertEqual(vibe_oauth.load_tokens()["id_token"], "id-1")
+                    vibe_oauth.clear_tokens()
+                    self.assertIsNone(vibe_oauth.load_tokens())
+
+    def test_bearer_token_refreshes_when_expiring(self):
+        stored = {"id_token": "old", "refresh_token": "r-1", "expires_at": time.time() - 10, "token_endpoint": "https://auth.mistral.ai/token"}
+        saved: list[dict] = []
+        with mock.patch.object(vibe_oauth, "load_tokens", return_value=dict(stored)), \
+             mock.patch.object(vibe_oauth, "save_tokens", side_effect=saved.append), \
+             mock.patch.object(vibe_oauth, "refresh_tokens", return_value={"id_token": "new", "expires_in": 3600}) as refresh:
+            self.assertEqual(vibe_oauth.bearer_token(), "new")
+        refresh.assert_called_once()
+        self.assertEqual(saved[-1]["id_token"], "new")
+        self.assertEqual(saved[-1]["refresh_token"], "r-1")
+
+    def test_bearer_token_is_empty_when_signed_out(self):
+        with mock.patch.object(vibe_oauth, "load_tokens", return_value=None):
+            self.assertEqual(vibe_oauth.bearer_token(), "")
+
+    def test_device_poll_waits_for_approval(self):
+        responses = [
+            {"error": "authorization_pending"},
+            {"id_token": "id-2", "access_token": "a", "expires_in": 60},
+        ]
+        with mock.patch.object(vibe_oauth, "_post_form", side_effect=responses):
+            result = vibe_oauth.poll_device_token(
+                {"device_code": "d", "interval": 0, "expires_in": 10}, token_endpoint="https://auth.mistral.ai/token"
+            )
+        self.assertEqual(result["id_token"], "id-2")
+
+    def test_tokens_from_response_sets_expiry(self):
+        tokens = vibe_oauth._tokens_from_response(
+            {"id_token": "i", "access_token": "a", "refresh_token": "r", "expires_in": 120},
+            token_endpoint="https://auth.mistral.ai/token",
+        )
+        self.assertGreater(tokens["expires_at"], time.time() + 60)
+        self.assertEqual(tokens["client_id"], vibe_oauth.CLIENT_ID)
+
+    def test_tokens_from_response_raises_on_error(self):
+        with self.assertRaises(RuntimeError):
+            vibe_oauth._tokens_from_response({"error": "access_denied"}, token_endpoint="https://auth.mistral.ai/token")
+
+
+if __name__ == "__main__":
+    unittest.main()
