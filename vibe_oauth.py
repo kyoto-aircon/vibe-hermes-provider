@@ -572,12 +572,18 @@ def _console_fallback_path() -> Path:
 
 
 def load_console_key() -> str:
-    """The Vibe API key from the Hermes credential pool, else the plugin data file."""
+    """The Vibe API key from the Hermes credential pool, else the plugin data file.
+
+    The pool also holds rows Hermes derives from ``MISTRAL_API_KEY`` / ``VIBE_API_KEY``;
+    the key the console sign-in stored is the ``manual`` one, so it is preferred.
+    """
     try:
         from hermes_cli.auth import read_credential_pool
 
-        for row in read_credential_pool(PROVIDER_ID) or []:
-            if isinstance(row, dict) and row.get("access_token"):
+        rows = [row for row in (read_credential_pool(PROVIDER_ID) or []) if isinstance(row, dict)]
+        manual = [row for row in rows if str(row.get("source") or "") == "manual"]
+        for row in manual + rows:
+            if row.get("access_token") and str(row.get("auth_type") or "api_key") == "api_key":
                 return str(row["access_token"]).strip()
     except Exception:
         pass

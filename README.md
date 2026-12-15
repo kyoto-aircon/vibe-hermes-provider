@@ -59,8 +59,9 @@ direct mode it does not need the Vibe CLI installed at all. Lookup order:
    (`hermes config set plugins.entries.hermes-vibe.settings.api_key <key>`)
 2. **The Vibe API key** from the console sign-in — the key the Vibe CLI itself uses,
    stored in Hermes' credential pool (`auth.json`, provider `vibe`)
-3. A Vibe OIDC sign-in (ID token) stored in Hermes' auth store
-4. `MISTRAL_API_KEY` in the environment
+3. `VIBE_API_KEY` in `.env` — where the Desktop's secret key field writes
+4. A Vibe OIDC sign-in (ID token) stored in Hermes' auth store
+5. `MISTRAL_API_KEY` in the environment, unless `env_key_fallback` is off
 
 **Why the order matters.** The Vibe allowance is roughly 10× the API allowance, and
 `MISTRAL_API_KEY` is the ordinary Mistral API key. Hermes resolves an `api_key`
@@ -90,11 +91,11 @@ the Desktop/TUI **Plugins hub**, from `hermes plugins config hermes-vibe`, and f
 |---|---|---|---|
 | `mode` | `direct` \| `acp` | `direct` | `acp` runs the stock `vibe-acp` binary instead |
 | `env_key_fallback` | bool | `true` | allow `MISTRAL_API_KEY` as the last-resort credential |
-| `api_key` | secret | — | stored in `.env` as `VIBE_API_KEY` (never `config.yaml`), used before any sign-in |
+| `api_key` | secret | — | stored in `.env` as `VIBE_API_KEY` (never `config.yaml`), used after the console sign-in and before the OIDC token |
 
 The secret field is why `VIBE_API_KEY` exists: Hermes never writes secrets to
-`config.yaml`, so the Desktop's key box lands in `.env`. It is read right after the
-`settings.api_key` entry and before the console key and the OIDC token.
+`config.yaml`, so the Desktop's key box lands in `.env`. It is read after the console
+sign-in's key and before the OIDC token.
 
 ### Two sign-ins
 
@@ -187,13 +188,19 @@ reset is unambiguous:
 
 `vibe -p "…"` in headless mode is a useful control.
 
+**Observed (December 2026, EDU plan, console-provisioned Vibe API key):** the Vibe
+allowance moved and the API allowance did not — the direct route with Vibe's headers
+and `metadata` block lands on the Vibe bucket. The OIDC ID token has not been measured
+separately.
+
 ## What this plugin deliberately does not do
 
 - **No Vibe patching.** It does not touch `~/.vibe`, Vibe's config, or its credentials.
 - **No version pin.** The `User-Agent` version is read from the installed `mistral-vibe`
   when present, else a constant.
-- **No credential writes.** OAuth tokens live in Hermes' auth store; the API key lives
-  in Hermes' config.
+- **No credential writes.** The console Vibe API key lives in Hermes' credential pool
+  (`auth.json`), the OIDC tokens in Hermes' auth store, and the Desktop key field in
+  `.env` as `VIBE_API_KEY`. Nothing is written to `~/.vibe`.
 
 ## Tests
 

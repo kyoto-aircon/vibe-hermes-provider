@@ -304,15 +304,17 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, vibe_client._MAX_RETRIES)
         self.assertEqual(len(self.stub.requests), vibe_client._MAX_RETRIES + 1)
 
-    def test_vibe_api_key_env_beats_the_console_key(self):
+    def test_vibe_api_key_env_is_a_fallback_behind_the_console_key(self):
         with mock.patch.dict("os.environ", {"VIBE_API_KEY": "desktop-key"}, clear=False), \
              mock.patch.object(vibe_client, "_sibling") as sibling:
             sibling.return_value.load_console_key.return_value = "console-key"
+            self.assertEqual(vibe_client.vibe_native_key({}), "console-key")
+            sibling.return_value.load_console_key.return_value = ""
             self.assertEqual(vibe_client.vibe_native_key({}), "desktop-key")
             self.assertEqual(vibe_client.resolve_api_key({}), "desktop-key")
 
     def test_env_key_fallback_can_be_switched_off(self):
-        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key", "VIBE_API_KEY": ""}, clear=False):
             with mock.patch.object(vibe_client, "_sibling", side_effect=ImportError):
                 self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": False}), "")
                 self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": "false"}), "")
@@ -325,7 +327,7 @@ class VibeClientTest(unittest.TestCase):
                 self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": False}), "console-key")
 
     def test_resolve_api_key_order(self):
-        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key", "VIBE_API_KEY": ""}, clear=False):
             self.assertEqual(vibe_client.resolve_api_key({"api_key": "setting-key"}), "setting-key")
             with mock.patch.object(vibe_client, "_sibling") as sibling:
                 sibling.return_value.load_console_key.return_value = "console-key"

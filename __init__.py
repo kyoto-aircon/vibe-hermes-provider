@@ -289,11 +289,11 @@ def _credential_source() -> tuple[str, str]:
     settings = _settings()
     if str(settings.get("api_key") or "").strip():
         return "plugin api_key setting", str(settings["api_key"]).strip()
+    if key := _oauth.load_console_key():
+        return "Vibe API key (console sign-in)", key
     vibe_env = str(_client.os.getenv(_client.VIBE_ENV_KEY, "") or "").strip()
     if vibe_env:
         return f"{_client.VIBE_ENV_KEY} (Desktop key field)", vibe_env
-    if key := _oauth.load_console_key():
-        return "Vibe API key (console sign-in)", key
     if tokens := _oauth.load_tokens():
         return "Vibe OIDC sign-in (ID token)", str(tokens.get("id_token") or tokens.get("access_token") or "")
     env = str(_client.os.getenv(_client.ENV_KEY, "") or "").strip()

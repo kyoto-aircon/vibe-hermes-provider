@@ -195,20 +195,20 @@ def vibe_native_key(settings: dict[str, Any] | None = None) -> str:
     key = str((settings or {}).get("api_key") or "").strip()
     if key:
         return key
-    # The Desktop's secret field writes .env, not config.yaml.
-    env_key = os.getenv(VIBE_ENV_KEY, "").strip()
-    if env_key:
-        return env_key
     try:
         oauth = _sibling("vibe_oauth")
     except Exception:
-        return ""
+        return os.getenv(VIBE_ENV_KEY, "").strip()
     try:
         console_key = oauth.load_console_key()
     except Exception:
         console_key = ""
     if console_key:
         return console_key
+    # The Desktop's secret field writes .env, not config.yaml.
+    env_key = os.getenv(VIBE_ENV_KEY, "").strip()
+    if env_key:
+        return env_key
     try:
         return oauth.bearer_token()
     except Exception:
