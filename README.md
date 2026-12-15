@@ -69,6 +69,17 @@ plugin drops the host's key whenever a Vibe-native credential (1–3) exists —
 key always wins. `hermes auth status vibe` names the credential in use and its last
 four characters, so you can tell at a glance which bucket you are on.
 
+**Keeping the provider off `MISTRAL_API_KEY`.** That variable is usually shared with
+other tools (TTS, embeddings, scripts), so you may not want the provider spending it:
+
+```sh
+hermes config set plugins.entries.hermes-vibe.settings.env_key_fallback false
+```
+
+With it off, step 4 is skipped entirely and the host's key is not even handed to the
+client — the provider can only use a Vibe credential, and reports "not signed in" when
+there is none.
+
 ### Two sign-ins
 
 ```sh

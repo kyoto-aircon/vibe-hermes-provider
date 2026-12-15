@@ -209,15 +209,35 @@ def vibe_native_key(settings: dict[str, Any] | None = None) -> str:
         return ""
 
 
+def env_key_allowed(settings: dict[str, Any] | None = None) -> bool:
+    """Whether ``MISTRAL_API_KEY`` may be used as a fallback credential.
+
+    ``settings.env_key_fallback: false`` keeps the provider off the ordinary Mistral API
+    key — the one other tools (TTS, embeddings, scripts) share — so it can only ever use
+    a Vibe credential.
+    """
+    settings = plugin_settings() if settings is None else settings
+    value = (settings or {}).get("env_key_fallback", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
 def resolve_api_key(settings: dict[str, Any] | None = None) -> str:
     """The Hermes-local credential, in order of how Vibe-native it is.
 
     1. the plugin's own ``api_key`` setting
     2. the Vibe API key from the console sign-in (the key the Vibe CLI itself uses)
     3. the Vibe OIDC sign-in's ID token
-    4. ``MISTRAL_API_KEY`` in the environment
+    4. ``MISTRAL_API_KEY`` in the environment, unless ``settings.env_key_fallback`` is false
     """
-    return vibe_native_key(settings) or os.getenv(ENV_KEY, "").strip()
+    settings = plugin_settings() if settings is None else settings
+    key = vibe_native_key(settings)
+    if key:
+        return key
+    if not env_key_allowed(settings):
+        return ""
+    return os.getenv(ENV_KEY, "").strip()
 
 
 def _effective_timeout(timeout: Any, default: float = 900.0) -> float:

@@ -153,6 +153,12 @@ class CatalogSeamTest(unittest.TestCase):
             client = self.profile.create_client(api_key="plain-api-key", base_url="https://api.mistral.ai/v1")
         self.assertEqual(client._api_key, "plain-api-key")
 
+    def test_host_api_key_is_dropped_when_the_env_fallback_is_off(self):
+        with mock.patch.object(self.plugin._client, "vibe_native_key", return_value=""), \
+             mock.patch.object(self.plugin._client, "env_key_allowed", return_value=False):
+            client = self.profile.create_client(api_key="plain-api-key", base_url="https://api.mistral.ai/v1")
+        self.assertIsNone(client._api_key)
+
     def test_credential_source_names_what_would_be_used(self):
         with mock.patch.object(self.plugin, "_settings", return_value={}), \
              mock.patch.object(self.plugin._oauth, "load_console_key", return_value="vibe-key"), \

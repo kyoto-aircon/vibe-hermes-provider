@@ -304,6 +304,19 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, vibe_client._MAX_RETRIES)
         self.assertEqual(len(self.stub.requests), vibe_client._MAX_RETRIES + 1)
 
+    def test_env_key_fallback_can_be_switched_off(self):
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
+            with mock.patch.object(vibe_client, "_sibling", side_effect=ImportError):
+                self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": False}), "")
+                self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": "false"}), "")
+                self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": "0"}), "")
+                self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": True}), "env-key")
+                self.assertEqual(vibe_client.resolve_api_key({}), "env-key")
+            # A Vibe-native credential still wins even with the env fallback off.
+            with mock.patch.object(vibe_client, "_sibling") as sibling:
+                sibling.return_value.load_console_key.return_value = "console-key"
+                self.assertEqual(vibe_client.resolve_api_key({"env_key_fallback": False}), "console-key")
+
     def test_resolve_api_key_order(self):
         with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
             self.assertEqual(vibe_client.resolve_api_key({"api_key": "setting-key"}), "setting-key")

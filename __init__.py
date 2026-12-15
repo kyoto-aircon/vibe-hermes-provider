@@ -294,7 +294,7 @@ def _credential_source() -> tuple[str, str]:
     if tokens := _oauth.load_tokens():
         return "Vibe OIDC sign-in (ID token)", str(tokens.get("id_token") or tokens.get("access_token") or "")
     env = str(_client.os.getenv(_client.ENV_KEY, "") or "").strip()
-    if env:
+    if env and _client.env_key_allowed(settings):
         return f"{_client.ENV_KEY} environment", env
     return "", ""
 
@@ -366,7 +366,9 @@ class VibeProfile(ProviderProfile):
         # ordinary Mistral API key, which draws on the much smaller API allowance. When a
         # Vibe-native credential exists (plugin setting, console Vibe API key, OIDC ID
         # token) it must win, so drop the host's key and let the client resolve its own.
-        if _client.vibe_native_key():
+        # ``settings.env_key_fallback: false`` drops it even with no Vibe credential, so
+        # the provider never spends the shared MISTRAL_API_KEY.
+        if _client.vibe_native_key() or not _client.env_key_allowed():
             client_kwargs.pop("api_key", None)
         return _client.VibeClient(**client_kwargs)
 
