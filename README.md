@@ -79,6 +79,12 @@ The provider also declares an **Accounts card**, so it appears on Hermes Desktop
 Providers page with a *Sign in with Vibe* button that runs the same PKCE flow in-app
 (loopback listener on `127.0.0.1:8766`, pasted-code fallback if the port is busy).
 
+**Headless server** (no browser): `hermes auth add vibe` prints the URL, and when no
+browser can be opened it falls back to Vibe's **device code** — it prints
+`https://auth.mistral.ai/oauth2/device/verify?user_code=…` and polls until you approve
+it from any other machine. No loopback port is needed for that path. With a terminal
+attached you can also paste the redirect URL or the bare code.
+
 ## Select it
 
 ```sh

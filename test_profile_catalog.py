@@ -231,6 +231,29 @@ class CatalogSeamTest(unittest.TestCase):
         convert.assert_called_once()
         self.assertIs(started["session"], session_cls.return_value)
 
+    def test_headless_login_falls_back_to_the_device_code(self):
+        with mock.patch.object(self.plugin.webbrowser, "open", return_value=False), \
+             mock.patch.object(self.plugin, "_device_login", return_value=True) as device, \
+             mock.patch.object(self.plugin._oauth, "PKCELoginSession") as session_cls:
+            self.assertTrue(self.plugin._oauth_login())
+        device.assert_called_once()
+        session_cls.return_value.close.assert_called()
+
+    def test_device_login_prints_the_code_and_saves_tokens(self):
+        metadata = {"device_authorization_endpoint": "https://auth.mistral.ai/oauth2/device/auth",
+                    "token_endpoint": "https://auth.mistral.ai/oauth2/token"}
+        device = {"device_code": "d", "user_code": "ABCD-1234", "verification_uri": "https://auth.mistral.ai/device",
+                  "interval": 0, "expires_in": 10}
+        with mock.patch.object(self.plugin._oauth, "discover", return_value=metadata), \
+             mock.patch.object(self.plugin._oauth, "device_authorize", return_value=device), \
+             mock.patch.object(self.plugin._oauth, "poll_device_token", return_value={"id_token": "i", "expires_in": 60}), \
+             mock.patch.object(self.plugin._oauth, "_tokens_from_response", return_value={"id_token": "i"}), \
+             mock.patch.object(self.plugin._oauth, "save_tokens") as save, \
+             mock.patch("builtins.print") as printed:
+            self.assertTrue(self.plugin._device_login())
+        save.assert_called_once()
+        self.assertTrue(any("ABCD-1234" in str(call) for call in printed.call_args_list))
+
     def test_auth_handler_owns_logout_and_status(self):
         with mock.patch.object(self.plugin._oauth, "clear_tokens") as clear:
             self.assertTrue(self.plugin._auth_handler("logout"))

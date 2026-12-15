@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -159,16 +160,74 @@ def _live_model_ids() -> list[str] | None:
     return ids or None
 
 
+def _device_login() -> bool:
+    """Headless sign-in: print a code and a URL, poll until it is approved."""
+    metadata = _oauth.discover()
+    endpoint = str(metadata.get("device_authorization_endpoint") or "")
+    token_endpoint = str(metadata.get("token_endpoint") or "")
+    if not endpoint or not token_endpoint:
+        print("Vibe's issuer advertises no device sign-in endpoint; set an API key instead.")
+        return False
+    device = _oauth.device_authorize(device_endpoint=endpoint)
+    if device.get("error"):
+        print(f"Vibe device sign-in failed: {device.get('error')}: {device.get('error_description', '')}".strip())
+        return False
+    url = device.get("verification_uri_complete") or device.get("verification_uri") or ""
+    print(f"Open {url} and enter the code: {device.get('user_code', '')}")
+    tokens = _oauth.poll_device_token(device, token_endpoint=token_endpoint)
+    _save_login_tokens(tokens)
+    print("Signed in to Vibe for Hermes.")
+    return True
+
+
 def _oauth_login() -> bool:
-    """Browser PKCE sign-in against Vibe's OIDC issuer, tokens saved in Hermes' store."""
+    """Browser PKCE sign-in. Headless: device code, or a pasted redirect URL."""
     session = _oauth.PKCELoginSession()
     try:
-        webbrowser.open(session.auth_url)
-        tokens = session.wait_for_callback()
+        print(f"Open this URL to sign in to Vibe:\n  {session.auth_url}")
+        try:
+            opened = bool(webbrowser.open(session.auth_url))
+        except Exception:
+            opened = False
+        if not opened:
+            # No browser here (headless server, SSH, container): the device code needs no
+            # loopback at all, so the sign-in can be finished from any other machine.
+            session.close()
+            return _device_login()
+        tokens: dict[str, Any] = {}
+        errors: list[BaseException] = []
+        done = threading.Event()
+
+        def finish(step: Any) -> None:
+            try:
+                got = step()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+                done.set()
+                return
+            if got:
+                tokens.update(got)
+                done.set()
+
+        threading.Thread(target=finish, args=(session.wait_for_callback,), daemon=True).start()
+        if sys.stdin is not None and sys.stdin.isatty():
+            def read_stdin() -> None:
+                print("Or paste the redirect URL (or the code) here and press Enter:")
+                try:
+                    line = sys.stdin.readline().strip()
+                except Exception:
+                    return
+                if line:
+                    finish(lambda: session.submit_code(line))
+
+            threading.Thread(target=read_stdin, daemon=True).start()
+        done.wait(timeout=session.expires_in)
     finally:
         session.close()
+    if errors:
+        raise errors[0]
     if not tokens:
-        print("Vibe sign-in was cancelled.")
+        print("Vibe sign-in timed out.")
         return False
     _save_login_tokens(tokens, session)
     print("Signed in to Vibe for Hermes.")
