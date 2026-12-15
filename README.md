@@ -57,33 +57,39 @@ direct mode it does not need the Vibe CLI installed at all. Lookup order:
 
 1. `plugins.entries.hermes-vibe.settings.api_key`
    (`hermes config set plugins.entries.hermes-vibe.settings.api_key <key>`)
-2. A Vibe OAuth sign-in stored in Hermes' auth store (below)
-3. `MISTRAL_API_KEY` in the environment
+2. **The Vibe API key** from the console sign-in — the key the Vibe CLI itself uses,
+   stored in Hermes' credential pool (`auth.json`, provider `vibe`)
+3. A Vibe OIDC sign-in (ID token) stored in Hermes' auth store
+4. `MISTRAL_API_KEY` in the environment
 
-### OAuth sign-in
-
-The same OIDC registration Vibe's CLI uses — issuer `https://auth.mistral.ai`, client
-id `829da7e7-628f-4795-829a-8cca609c76d4`, audience `https://api.mistral.ai`, scope
-`openid offline_access email profile`, loopback redirect
-`http://127.0.0.1:8766/callback` — run by the plugin and stored in Hermes' own auth
-store (`~/.hermes/auth.json`, provider `vibe`). The ID token is the Bearer sent to the
-API; the refresh token renews it.
+### Two sign-ins
 
 ```sh
-hermes auth add vibe      # opens the browser, waits for the callback
+hermes auth add vibe               # Vibe console sign-in → Vibe API key (default)
+hermes auth add vibe --type oauth  # OIDC sign-in → ID token
+hermes auth add vibe --no-browser  # print the URL, don't launch a browser
 hermes auth status vibe
 hermes auth logout vibe
 ```
 
-The provider also declares an **Accounts card**, so it appears on Hermes Desktop's
-Providers page with a *Sign in with Vibe* button that runs the same PKCE flow in-app
-(loopback listener on `127.0.0.1:8766`, pasted-code fallback if the port is busy).
+**Console sign-in (default).** `POST console.mistral.ai/api/vibe/sign-in` starts a
+poll-based PKCE flow, the browser approves on `console.mistral.ai`, and the plugin
+exchanges the approval for the Vibe API key (`/api/vibe/sign-in/<id>/exchange`) and
+reads the account back with `/api/vibe/whoami`. No loopback listener, so it works from
+a headless server and from a browser on another machine. The key lands in Hermes'
+credential pool, so `hermes auth list` shows it and it can be rotated like any other
+pooled credential.
 
-**Headless server** (no browser): `hermes auth add vibe` prints the URL, and when no
-browser can be opened it falls back to Vibe's **device code** — it prints
-`https://auth.mistral.ai/oauth2/device/verify?user_code=…` and polls until you approve
-it from any other machine. No loopback port is needed for that path. With a terminal
-attached you can also paste the redirect URL or the bare code.
+**OIDC sign-in (`--type oauth`).** The same registration Vibe's CLI uses — issuer
+`https://auth.mistral.ai`, client id `829da7e7-628f-4795-829a-8cca609c76d4`, audience
+`https://api.mistral.ai`, scope `openid offline_access email profile`, loopback
+redirect `http://127.0.0.1:8766/callback`. The ID token is the Bearer sent to the API;
+the refresh token renews it. When no browser can be opened it falls back to Vibe's
+**device code** (`https://auth.mistral.ai/oauth2/device/verify?user_code=…`), which
+also needs no loopback.
+
+The provider also declares an **Accounts card**, so it appears on Hermes Desktop's
+Providers page with a *Sign in with Vibe* button that runs the console sign-in in-app.
 
 ## Select it
 
@@ -168,10 +174,50 @@ without network. Provider wiring is also covered by Hermes' own gate:
 hermes plugins validate .
 ```
 
+## Troubleshooting
+
+**The provider is in the model picker but not on the Providers page.** Restart Hermes
+Desktop after installing or updating the plugin — its web server loads plugin code at
+startup. The card comes from the profile's `account_card`.
+
+**`hermes status` does not list Mistral Vibe.** It only lists providers with a
+credential Hermes can see. Sign in (`hermes auth add vibe`) or put `MISTRAL_API_KEY`
+in `~/.hermes/.env`.
+
+**`Invalid model` / 422 on the first turn.** Hermes' default model (`claude-sonnet-5-5`)
+is not a Mistral model. Pick one from the provider's list, e.g.
+`-m mistral-large-4-0` or `-m mistral-vibe-cli-latest`.
+
+**`reasoning_effort X is not supported for this model`.** The client learns the levels
+from that very 400 and clamps on the next call; if you see it twice, the model rejects
+the field entirely — unset `agent.reasoning_effort` for that model.
+
+**`HTTP Error 403: Forbidden` during sign-in.** `auth.mistral.ai` answers 403 to
+urllib's default User-Agent; the plugin sends Vibe's. If you see it, check for a proxy
+rewriting headers.
+
+**"Vibe sign-in returned no code".** A stray loopback request (favicon, a reloaded
+`/callback` tab) used to be read as the answer. Fixed; every loopback hit is logged to
+`~/.hermes/logs/vibe-oauth.log` (`%LOCALAPPDATA%\hermes\logs` on Windows).
+
+**Sign-in hangs on a headless server.** Use the default console sign-in (poll-based, no
+loopback) or `--type oauth` with no browser, which falls back to the device code.
+
+**Reasoning does not show.** Only models that stream `thinking` chunks show it
+(`mistral-large-4-0`, `zai-glm-5-3`). `mistral-medium-3-5` and `magistral-*` put their
+reasoning inline in the answer text.
+
+**429 / 5xx.** Retried twice with backoff, honouring `Retry-After`. Persistent 429s mean
+the account's rate limit, not the plugin.
+
+**Billing looks wrong.** `GET /v1/models` proves visibility, not quota coverage. Run the
+billing check above after a reset.
+
 ## Roadmap
 
 - Headless `vibe -p` as a third mode (for when the direct call is rejected).
-- Device-code OAuth flow as an automatic fallback when no browser can be opened.
+- Multiple Vibe accounts in the pool with rotation (the pool already stores the console
+  key; selection is still first-entry).
 
 ## License
 

@@ -9,6 +9,7 @@ import pathlib
 import sys
 import tempfile
 import time
+import types
 import unittest
 import urllib.parse
 from unittest import mock
@@ -111,6 +112,61 @@ class OAuthTest(unittest.TestCase):
             metadata = vibe_oauth.discover()
         self.assertEqual(metadata["token_endpoint"], "https://auth.mistral.ai/oauth2/token")
         self.assertIn("Mistral-Vibe", captured[0].get_header("User-agent") or "")
+
+    def test_console_login_walks_start_poll_exchange_whoami(self):
+        started = {"process_id": "p1", "sign_in_url": "https://console.mistral.ai/x",
+                   "poll_url": "https://console.mistral.ai/poll", "code_verifier": "v"}
+        polls = [{"status": "pending"}, {"status": "completed", "exchange_token": "tok"}]
+        with mock.patch.object(vibe_oauth, "console_sign_in_start", return_value=started), \
+             mock.patch.object(vibe_oauth, "console_sign_in_poll", side_effect=polls), \
+             mock.patch.object(vibe_oauth, "console_sign_in_exchange", return_value="vibe-key") as exchange, \
+             mock.patch.object(vibe_oauth, "console_whoami", return_value={"email": "a@b.c"}), \
+             mock.patch.object(vibe_oauth.time, "sleep"):
+            result = vibe_oauth.console_login(poll_interval=0)
+        self.assertEqual(result["api_key"], "vibe-key")
+        self.assertEqual(result["identity"]["email"], "a@b.c")
+        exchange.assert_called_once_with("p1", "tok", "v")
+
+    def test_console_login_raises_when_denied(self):
+        started = {"process_id": "p1", "sign_in_url": "https://console.mistral.ai/x",
+                   "poll_url": "https://console.mistral.ai/poll", "code_verifier": "v"}
+        with mock.patch.object(vibe_oauth, "console_sign_in_start", return_value=started), \
+             mock.patch.object(vibe_oauth, "console_sign_in_poll", return_value={"status": "denied"}):
+            with self.assertRaises(RuntimeError):
+                vibe_oauth.console_login(poll_interval=0)
+
+    def test_console_session_polls_until_completed(self):
+        started = {"process_id": "p1", "sign_in_url": "https://console.mistral.ai/x",
+                   "poll_url": "https://console.mistral.ai/poll", "code_verifier": "v"}
+        with mock.patch.object(vibe_oauth, "console_sign_in_start", return_value=started), \
+             mock.patch.object(vibe_oauth, "console_sign_in_poll",
+                               side_effect=[{"status": "pending"}, {"status": "completed", "exchange_token": "t"}]), \
+             mock.patch.object(vibe_oauth, "console_sign_in_exchange", return_value="vibe-key"), \
+             mock.patch.object(vibe_oauth.time, "sleep"):
+            session = vibe_oauth.ConsoleLoginSession()
+            self.assertEqual(session.auth_url, "https://console.mistral.ai/x")
+            self.assertEqual(session.wait_for_callback(), {"api_key": "vibe-key"})
+            with self.assertRaises(RuntimeError):
+                session.submit_code("x")
+
+    def test_console_key_round_trips_through_the_fallback_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict("os.environ", {"HERMES_HOME": tmp}, clear=False), \
+                 mock.patch.dict(sys.modules, {"hermes_cli": None, "hermes_cli.auth": None,
+                                               "agent": None, "agent.credential_pool": None}):
+                self.assertEqual(vibe_oauth.load_console_key(), "")
+                vibe_oauth.save_console_key("vibe-key")
+                self.assertEqual(vibe_oauth.load_console_key(), "vibe-key")
+                vibe_oauth.clear_console_key()
+                self.assertEqual(vibe_oauth.load_console_key(), "")
+
+    def test_console_key_prefers_the_hermes_credential_pool(self):
+        fake_auth = types.ModuleType("hermes_cli.auth")
+        fake_auth.read_credential_pool = lambda provider: [{"auth_type": "api_key", "access_token": "pool-key"}]
+        fake_cli = types.ModuleType("hermes_cli")
+        fake_cli.auth = fake_auth
+        with mock.patch.dict(sys.modules, {"hermes_cli": fake_cli, "hermes_cli.auth": fake_auth}):
+            self.assertEqual(vibe_oauth.load_console_key(), "pool-key")
 
     def test_pkce_session_completes_from_the_loopback_callback(self):
         import socket

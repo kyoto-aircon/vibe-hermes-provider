@@ -308,7 +308,10 @@ class VibeClientTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
             self.assertEqual(vibe_client.resolve_api_key({"api_key": "setting-key"}), "setting-key")
             with mock.patch.object(vibe_client, "_sibling") as sibling:
+                sibling.return_value.load_console_key.return_value = "console-key"
                 sibling.return_value.bearer_token.return_value = "oauth-token"
+                self.assertEqual(vibe_client.resolve_api_key({}), "console-key")
+                sibling.return_value.load_console_key.return_value = ""
                 self.assertEqual(vibe_client.resolve_api_key({}), "oauth-token")
             with mock.patch.object(vibe_client, "_sibling", side_effect=ImportError):
                 self.assertEqual(vibe_client.resolve_api_key({}), "env-key")

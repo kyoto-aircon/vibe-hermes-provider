@@ -452,3 +452,235 @@ class PKCELoginSession:
                 server.server_close()
             except Exception:
                 pass
+
+
+# ── Vibe console sign-in: provisions the Vibe API key itself ──────────────────
+#
+# The other credential Vibe hands out. ``console.mistral.ai/api/vibe/sign-in``
+# runs a poll-based PKCE flow (no loopback redirect, so it works from any machine)
+# and exchanges the approval for the API key the Vibe CLI itself uses. That key is
+# a different credential from the OIDC ID token above, and may sit in a different
+# billing bucket, so the plugin supports both.
+
+CONSOLE_BASE = "https://console.mistral.ai"
+
+
+def _json_request(url: str, *, method: str = "GET", body: dict[str, Any] | None = None,
+                  headers: dict[str, str] | None = None, timeout: float = 20.0) -> dict[str, Any]:
+    merged = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    merged.update(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        merged["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=merged)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Vibe console sign-in HTTP {exc.code}: {text[:300]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach {url}: {exc.reason}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"Vibe console sign-in returned an unexpected payload from {url}")
+    return payload
+
+
+def console_sign_in_start(*, timeout: float = 20.0) -> dict[str, Any]:
+    """``POST /api/vibe/sign-in`` → ``{process_id, sign_in_url, poll_url, expires_at}``."""
+    verifier, challenge = pkce_pair()
+    started = _json_request(
+        f"{CONSOLE_BASE}/api/vibe/sign-in",
+        method="POST",
+        body={"code_challenge": challenge, "code_challenge_method": "S256"},
+        timeout=timeout,
+    )
+    for field in ("sign_in_url", "poll_url", "process_id"):
+        if not started.get(field):
+            raise RuntimeError(f"Vibe console sign-in returned no {field}")
+    started["code_verifier"] = verifier
+    return started
+
+
+def console_sign_in_poll(poll_url: str, *, timeout: float = 20.0) -> dict[str, Any]:
+    """``GET <poll_url>`` → ``{status: pending|completed|denied, exchange_token}``."""
+    return _json_request(poll_url, timeout=timeout)
+
+
+def console_sign_in_exchange(process_id: str, exchange_token: str, code_verifier: str,
+                             *, timeout: float = 20.0) -> str:
+    """``POST /api/vibe/sign-in/<process_id>/exchange`` → the Vibe API key."""
+    result = _json_request(
+        f"{CONSOLE_BASE}/api/vibe/sign-in/{process_id}/exchange",
+        method="POST",
+        body={"exchange_token": exchange_token, "code_verifier": code_verifier},
+        timeout=timeout,
+    )
+    key = str(result.get("api_key") or "").strip()
+    if not key:
+        raise RuntimeError("Vibe console sign-in returned no api_key")
+    return key
+
+
+def console_whoami(api_key: str, *, timeout: float = 20.0) -> dict[str, Any]:
+    """``GET /api/vibe/whoami`` with the new key: the account it belongs to."""
+    return _json_request(
+        f"{CONSOLE_BASE}/api/vibe/whoami",
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=timeout,
+    )
+
+
+def console_login(*, on_url: Any = None, timeout: float = 300.0, poll_interval: float = 2.0) -> dict[str, Any]:
+    """Run the whole console flow. Returns ``{"api_key": ..., "identity": {...}}``.
+
+    No loopback listener: the approval happens on console.mistral.ai and this side
+    polls, so it works on a headless server and from a remote browser alike.
+    """
+    started = console_sign_in_start()
+    if callable(on_url):
+        on_url(str(started["sign_in_url"]))
+    deadline = time.monotonic() + timeout
+    result: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        result = console_sign_in_poll(str(started["poll_url"]))
+        status = str(result.get("status") or "")
+        if status == "completed":
+            break
+        if status and status != "pending":
+            raise RuntimeError(f"Vibe console sign-in was not approved ({status})")
+        time.sleep(poll_interval)
+    else:
+        raise TimeoutError("Timed out waiting for the Vibe console sign-in to be approved.")
+    token = str(result.get("exchange_token") or "")
+    if not token:
+        raise RuntimeError("Vibe console sign-in returned no exchange_token")
+    api_key = console_sign_in_exchange(str(started["process_id"]), token, str(started["code_verifier"]))
+    try:
+        identity = console_whoami(api_key)
+    except Exception:
+        identity = {}
+    return {"api_key": api_key, "identity": identity}
+
+
+# ── the console key's own store (Hermes credential pool, then plugin data) ────
+
+
+def _console_fallback_path() -> Path:
+    return _hermes_home() / "plugin-data" / "hermes-vibe" / "console_key.json"
+
+
+def load_console_key() -> str:
+    """The Vibe API key from the Hermes credential pool, else the plugin data file."""
+    try:
+        from hermes_cli.auth import read_credential_pool
+
+        for row in read_credential_pool(PROVIDER_ID) or []:
+            if isinstance(row, dict) and row.get("access_token"):
+                return str(row["access_token"]).strip()
+    except Exception:
+        pass
+    try:
+        data = json.loads(_console_fallback_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("api_key"):
+            return str(data["api_key"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def save_console_key(api_key: str, *, label: str = "Vibe plan key") -> None:
+    """Store the Vibe API key in the Hermes credential pool, else the plugin data file."""
+    key = str(api_key or "").strip()
+    if not key:
+        return
+    try:
+        from agent.credential_pool import PooledCredential, load_pool
+
+        pool = load_pool(PROVIDER_ID)
+        for index, entry in enumerate(pool.entries(), start=1):
+            if getattr(entry, "access_token", "") == key:
+                return
+        pool.add_entry(
+            PooledCredential(
+                provider=PROVIDER_ID,
+                id=secrets.token_hex(4),
+                label=label,
+                auth_type="api_key",
+                priority=0,
+                source="manual",
+                access_token=key,
+                base_url="https://api.mistral.ai/v1",
+            )
+        )
+        return
+    except Exception:
+        pass
+    path = _console_fallback_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"api_key": key}, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def clear_console_key() -> None:
+    """Drop the Vibe API key from the pool and the plugin data file."""
+    try:
+        from agent.credential_pool import load_pool
+
+        pool = load_pool(PROVIDER_ID)
+        for index in range(len(pool.entries()), 0, -1):
+            entry = pool.entries()[index - 1]
+            if getattr(entry, "auth_type", "") == "api_key":
+                pool.remove_index(index)
+    except Exception:
+        pass
+    try:
+        _console_fallback_path().unlink()
+    except OSError:
+        pass
+
+
+class ConsoleLoginSession:
+    """The console sign-in in Hermes' ``PKCESession`` shape, for the Desktop card.
+
+    No loopback listener: ``wait_for_callback`` polls the console, so the card works
+    from a remote browser as well as a local one.
+    """
+
+    expires_in = 300
+    poll_interval = 2
+
+    def __init__(self) -> None:
+        started = console_sign_in_start()
+        self._process_id = str(started["process_id"])
+        self._poll_url = str(started["poll_url"])
+        self._verifier = str(started["code_verifier"])
+        self.auth_url = str(started["sign_in_url"])
+
+    def wait_for_callback(self, *, cancelled: Any = None) -> dict[str, Any] | None:
+        deadline = time.monotonic() + self.expires_in
+        while time.monotonic() < deadline:
+            if callable(cancelled) and cancelled():
+                return None
+            result = console_sign_in_poll(self._poll_url)
+            status = str(result.get("status") or "")
+            if status == "completed":
+                token = str(result.get("exchange_token") or "")
+                if not token:
+                    raise RuntimeError("Vibe console sign-in returned no exchange_token")
+                key = console_sign_in_exchange(self._process_id, token, self._verifier)
+                return {"api_key": key}
+            if status and status != "pending":
+                raise RuntimeError(f"Vibe console sign-in was not approved ({status})")
+            time.sleep(self.poll_interval)
+        raise TimeoutError("Timed out waiting for the Vibe console sign-in to be approved.")
+
+    def submit_code(self, raw_code_or_url: str) -> dict[str, Any]:
+        raise RuntimeError("The Vibe console sign-in has no code to paste; approve it in the browser.")
+
+    def close(self) -> None:
+        return None

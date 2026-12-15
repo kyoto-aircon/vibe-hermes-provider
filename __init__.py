@@ -167,6 +167,26 @@ def _live_model_ids() -> list[str] | None:
     return ids or None
 
 
+def _console_login(open_browser: bool = True) -> bool:
+    """Vibe console sign-in: provisions the Vibe API key itself, no loopback needed."""
+    def show(url: str) -> None:
+        print(f"Open this URL to sign in to Vibe:\n  {url}")
+        if not open_browser:
+            return
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    result = _oauth.console_login(on_url=show)
+    key = str(result.get("api_key") or "")
+    _oauth.save_console_key(key)
+    identity = result.get("identity") or {}
+    who = identity.get("email") or identity.get("workspace_name") or identity.get("name") or ""
+    print(f"Signed in to Vibe for Hermes{f' as {who}' if who else ''}.")
+    return True
+
+
 def _device_login() -> bool:
     """Headless sign-in: print a code and a URL, poll until it is approved."""
     metadata = _oauth.discover()
@@ -187,15 +207,18 @@ def _device_login() -> bool:
     return True
 
 
-def _oauth_login() -> bool:
-    """Browser PKCE sign-in. Headless: device code, or a pasted redirect URL."""
+def _oauth_login(open_browser: bool = True) -> bool:
+    """OIDC PKCE sign-in (ID token). Headless: device code, or a pasted redirect URL."""
     session = _oauth.PKCELoginSession()
     try:
         print(f"Open this URL to sign in to Vibe:\n  {session.auth_url}")
-        try:
-            opened = bool(webbrowser.open(session.auth_url))
-        except Exception:
-            opened = False
+        if not open_browser:
+            opened = True  # the operator opens it themselves; keep the loopback wait
+        else:
+            try:
+                opened = bool(webbrowser.open(session.auth_url))
+            except Exception:
+                opened = False
         if not opened:
             # No browser here (headless server, SSH, container): the device code needs no
             # loopback at all, so the sign-in can be finished from any other machine.
@@ -248,14 +271,26 @@ def _save_login_tokens(tokens: dict[str, Any], session: Any = None) -> dict[str,
     return {}
 
 
+def _save_console_key(result: Any) -> dict[str, Any]:
+    key = str((result or {}).get("api_key") or "") if isinstance(result, dict) else ""
+    if key:
+        _oauth.save_console_key(key)
+    return {}
+
+
 def _start_pkce_login() -> Any:
-    """Desktop Accounts card: in-app PKCE sign-in, tokens saved in Hermes' auth store."""
-    session = _oauth.PKCELoginSession()
-    return {"session": session, "on_complete": lambda tokens: _save_login_tokens(tokens, session)}
+    """Desktop Accounts card: Vibe console sign-in, key saved in Hermes' credential pool."""
+    session = _oauth.ConsoleLoginSession()
+    return {"session": session, "on_complete": lambda result: _save_console_key(result)}
 
 
 def _account_status() -> dict[str, Any]:
-    """The Accounts card's live status: OAuth sign-in, API key, or signed out."""
+    """The Accounts card's live status: console key, OAuth sign-in, API key, or signed out."""
+    if _oauth.load_console_key():
+        return {
+            "logged_in": True, "source": "api_key", "source_label": "Vibe API key (console sign-in)",
+            "token_preview": "", "expires_at": None, "has_refresh_token": False,
+        }
     tokens = _oauth.load_tokens()
     if tokens:
         return {
@@ -276,6 +311,7 @@ def _account_status() -> dict[str, Any]:
 
 def _disconnect_account(mode: str = "disconnect", sub: Any = None) -> dict[str, Any]:
     _oauth.clear_tokens()
+    _oauth.clear_console_key()
     return {"ok": True}
 
 
@@ -283,14 +319,25 @@ def _auth_handler(action: str, args: Any = None) -> bool:
     """``hermes auth add|status|logout vibe`` — the plugin owns these."""
     if action == "logout":
         _oauth.clear_tokens()
+        _oauth.clear_console_key()
         print("Signed out of Vibe for Hermes.")
         return True
     if action == "status":
-        tokens = _oauth.load_tokens()
-        print("Vibe: signed in (OAuth)" if tokens else "Vibe: not signed in")
+        if _oauth.load_console_key():
+            print("Vibe: signed in (Vibe API key from the console sign-in)")
+        elif _oauth.load_tokens():
+            print("Vibe: signed in (OAuth)")
+        else:
+            print("Vibe: not signed in")
         return True
     if action == "add":
-        return _oauth_login()
+        # Default: the Vibe console sign-in, which provisions the API key the Vibe CLI
+        # itself uses. ``--type oauth`` keeps the OIDC sign-in (ID token) instead.
+        kind = str(getattr(args, "type", "") or "").strip().lower()
+        open_browser = not bool(getattr(args, "no_browser", False))
+        if kind == "oauth":
+            return _oauth_login(open_browser=open_browser)
+        return _console_login(open_browser=open_browser)
     return False
 
 

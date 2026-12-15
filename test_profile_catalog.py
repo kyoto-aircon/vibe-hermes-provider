@@ -236,16 +236,38 @@ class CatalogSeamTest(unittest.TestCase):
              mock.patch.object(self.plugin._client, "resolve_api_key", return_value=""):
             self.assertFalse(self.profile.account_status()["logged_in"])
 
-    def test_start_pkce_login_saves_tokens_on_complete(self):
-        with mock.patch.object(self.plugin._oauth, "PKCELoginSession") as session_cls, \
-             mock.patch.object(self.plugin._oauth, "_tokens_from_response", return_value={"id_token": "i"}) as convert, \
-             mock.patch.object(self.plugin._oauth, "save_tokens") as save:
-            session_cls.return_value._token_endpoint = "https://auth.mistral.ai/token"
+    def test_start_pkce_login_saves_the_console_key_on_complete(self):
+        with mock.patch.object(self.plugin._oauth, "ConsoleLoginSession") as session_cls, \
+             mock.patch.object(self.plugin._oauth, "save_console_key") as save:
             started = self.profile.start_pkce_login()
-            started["on_complete"]({"id_token": "i", "expires_in": 60})
-        save.assert_called_once()
-        convert.assert_called_once()
+            started["on_complete"]({"api_key": "vibe-key"})
+        save.assert_called_once_with("vibe-key")
         self.assertIs(started["session"], session_cls.return_value)
+
+    def test_console_login_stores_the_key_and_prints_who(self):
+        with mock.patch.object(self.plugin._oauth, "console_login",
+                               return_value={"api_key": "vibe-key", "identity": {"email": "a@b.c"}}), \
+             mock.patch.object(self.plugin._oauth, "save_console_key") as save, \
+             mock.patch.object(self.plugin.webbrowser, "open", return_value=True), \
+             mock.patch("builtins.print") as printed:
+            self.assertTrue(self.plugin._console_login())
+        save.assert_called_once_with("vibe-key")
+        self.assertTrue(any("a@b.c" in str(call) for call in printed.call_args_list))
+
+    def test_auth_add_defaults_to_the_console_sign_in_and_honours_type_oauth(self):
+        args = types.SimpleNamespace(type="")
+        with mock.patch.object(self.plugin, "_console_login", return_value=True) as console, \
+             mock.patch.object(self.plugin, "_oauth_login", return_value=True) as oauth:
+            self.assertTrue(self.plugin._auth_handler("add", args))
+            self.assertTrue(self.plugin._auth_handler("add", types.SimpleNamespace(type="oauth")))
+        console.assert_called_once()
+        oauth.assert_called_once()
+
+    def test_account_status_reports_the_console_key_first(self):
+        with mock.patch.object(self.plugin._oauth, "load_console_key", return_value="vibe-key"), \
+             mock.patch.object(self.plugin._oauth, "load_tokens", return_value={"id_token": "i"}):
+            status = self.profile.account_status()
+        self.assertEqual(status["source_label"], "Vibe API key (console sign-in)")
 
     def test_headless_login_falls_back_to_the_device_code(self):
         with mock.patch.object(self.plugin.webbrowser, "open", return_value=False), \

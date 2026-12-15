@@ -187,17 +187,34 @@ def plugin_settings() -> dict[str, Any]:
 
 
 def resolve_api_key(settings: dict[str, Any] | None = None) -> str:
-    """The Hermes-local credential: API key setting, then OAuth sign-in, then env."""
+    """The Hermes-local credential, in order of how Vibe-native it is.
+
+    1. the plugin's own ``api_key`` setting
+    2. the Vibe API key from the console sign-in (the key the Vibe CLI itself uses)
+    3. the Vibe OIDC sign-in's ID token
+    4. ``MISTRAL_API_KEY`` in the environment
+    """
     settings = plugin_settings() if settings is None else settings
     key = str((settings or {}).get("api_key") or "").strip()
     if key:
         return key
     try:
-        token = _sibling("vibe_oauth").bearer_token()
+        oauth = _sibling("vibe_oauth")
     except Exception:
-        token = ""
-    if token:
-        return token
+        oauth = None
+    if oauth is not None:
+        try:
+            console_key = oauth.load_console_key()
+        except Exception:
+            console_key = ""
+        if console_key:
+            return console_key
+        try:
+            token = oauth.bearer_token()
+        except Exception:
+            token = ""
+        if token:
+            return token
     return os.getenv(ENV_KEY, "").strip()
 
 
