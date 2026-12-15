@@ -80,6 +80,22 @@ With it off, step 4 is skipped entirely and the host's key is not even handed to
 client — the provider can only use a Vibe credential, and reports "not signed in" when
 there is none.
 
+### Settings, on every surface
+
+`plugin.yaml` declares a `config_schema`, so the same three settings are editable from
+the Desktop/TUI **Plugins hub**, from `hermes plugins config hermes-vibe`, and from
+`hermes config set`:
+
+| Setting | Type | Default | Notes |
+|---|---|---|---|
+| `mode` | `direct` \| `acp` | `direct` | `acp` runs the stock `vibe-acp` binary instead |
+| `env_key_fallback` | bool | `true` | allow `MISTRAL_API_KEY` as the last-resort credential |
+| `api_key` | secret | — | stored in `.env` as `VIBE_API_KEY` (never `config.yaml`), used before any sign-in |
+
+The secret field is why `VIBE_API_KEY` exists: Hermes never writes secrets to
+`config.yaml`, so the Desktop's key box lands in `.env`. It is read right after the
+`settings.api_key` entry and before the console key and the OIDC token.
+
 ### Two sign-ins
 
 ```sh
