@@ -39,10 +39,20 @@ USER_AGENT = "mistral-client-python/Mistral-Vibe/3.2.3"
 _discovery_cache: dict[str, dict[str, Any]] = {}
 
 
+def _hermes_home() -> Path:
+    """Hermes' own directory on this OS: HERMES_HOME, else %LOCALAPPDATA%\\hermes, else ~/.hermes."""
+    home = os.getenv("HERMES_HOME", "").strip()
+    if home:
+        return Path(home)
+    if sys.platform == "win32":
+        return Path(os.getenv("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "hermes"
+    return Path.home() / ".hermes"
+
+
 def _log_callback(path: str) -> None:
     """Append every loopback request to a small log, so a failed sign-in can be read back."""
     try:
-        logs = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "logs"
+        logs = _hermes_home() / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         with (logs / "vibe-oauth.log").open("a", encoding="utf-8") as handle:
             handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {path}\n")
@@ -200,14 +210,7 @@ def refresh_tokens(refresh_token: str, *, token_endpoint: str, client_id: str = 
 
 
 def _fallback_path() -> Path:
-    home = os.getenv("HERMES_HOME", "").strip()
-    if home:
-        base = Path(home)
-    elif sys.platform == "win32":
-        base = Path(os.getenv("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "hermes"
-    else:
-        base = Path.home() / ".hermes"
-    return base / "plugin-data" / "hermes-vibe" / "oauth.json"
+    return _hermes_home() / "plugin-data" / "hermes-vibe" / "oauth.json"
 
 
 def _read_fallback() -> dict[str, Any] | None:
