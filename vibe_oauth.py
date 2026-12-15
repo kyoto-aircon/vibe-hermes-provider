@@ -32,6 +32,9 @@ REDIRECT_URI = "http://127.0.0.1:8766/callback"
 PROVIDER_ID = "vibe"
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 _EXPIRY_SKEW_SECONDS = 60.0
+# auth.mistral.ai sits behind a WAF that answers 403 to urllib's default
+# "Python-urllib/3.x" User-Agent, so every request names Vibe's client.
+USER_AGENT = "mistral-client-python/Mistral-Vibe/3.2.3"
 
 _discovery_cache: dict[str, dict[str, Any]] = {}
 
@@ -52,7 +55,10 @@ def discover(issuer: str = ISSUER, *, timeout: float = 15.0) -> dict[str, Any]:
     if issuer in _discovery_cache:
         return _discovery_cache[issuer]
     url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as response:
+    with urllib.request.urlopen(
+        urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT}),
+        timeout=timeout,
+    ) as response:
         metadata = json.loads(response.read().decode("utf-8", "replace"))
     if not isinstance(metadata, dict) or not metadata.get("token_endpoint"):
         raise RuntimeError(f"OIDC discovery at {url} returned no token_endpoint")
@@ -93,7 +99,11 @@ def _post_form(url: str, fields: dict[str, str], *, timeout: float = 30.0) -> di
     data = urllib.parse.urlencode(fields).encode("utf-8")
     request = urllib.request.Request(
         url, data=data, method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

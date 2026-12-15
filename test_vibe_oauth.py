@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.parse
 from unittest import mock
+from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -86,6 +87,30 @@ class OAuthTest(unittest.TestCase):
     def test_tokens_from_response_raises_on_error(self):
         with self.assertRaises(RuntimeError):
             vibe_oauth._tokens_from_response({"error": "access_denied"}, token_endpoint="https://auth.mistral.ai/token")
+
+    def test_discovery_names_vibe_in_the_user_agent(self):
+        captured: list[Any] = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"token_endpoint": "https://auth.mistral.ai/oauth2/token",
+                                   "authorization_endpoint": "https://auth.mistral.ai/oauth2/auth"}).encode()
+
+        def fake_urlopen(request, timeout=None):
+            captured.append(request)
+            return FakeResponse()
+
+        with mock.patch.object(vibe_oauth, "_discovery_cache", {}), \
+             mock.patch.object(vibe_oauth.urllib.request, "urlopen", side_effect=fake_urlopen):
+            metadata = vibe_oauth.discover()
+        self.assertEqual(metadata["token_endpoint"], "https://auth.mistral.ai/oauth2/token")
+        self.assertIn("Mistral-Vibe", captured[0].get_header("User-agent") or "")
 
     def test_pkce_session_completes_from_the_loopback_callback(self):
         import socket
