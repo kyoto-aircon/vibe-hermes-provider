@@ -395,6 +395,10 @@ class VibeClient:
         self._catalog: list[dict[str, Any]] = []
         self._catalog_at = 0.0
 
+    def close(self) -> None:
+        """Hermes' client lifecycle calls ``close()`` on every client it holds."""
+        self.is_closed = True
+
     # ── credential / headers ──────────────────────────────────────────────
 
     def _key(self) -> str:
@@ -404,6 +408,18 @@ class VibeClient:
         if not key:
             raise VibeAuthError(MISSING_KEY_HINT)
         return key
+
+    # Hermes reads ``client.api_key`` on any client it holds — vision, accounting,
+    # error classification, async rebuild, turn recovery (which also assigns it).
+    # Without this the vision tool died with "'VibeClient' object has no attribute
+    # 'api_key'" before sending a request.
+    @property
+    def api_key(self) -> str:
+        return self._api_key or resolve_api_key(self._settings)
+
+    @api_key.setter
+    def api_key(self, value: str | None) -> None:
+        self._api_key = value
 
     def _headers(self, *, stream: bool) -> dict[str, str]:
         return {

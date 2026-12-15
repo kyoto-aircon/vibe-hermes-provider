@@ -233,6 +233,20 @@ class VibeClientTest(unittest.TestCase):
                 client.chat.completions.create(model="m", messages=[])
         self.assertIn("hermes auth add vibe", str(caught.exception))
 
+    def test_client_exposes_the_attributes_hermes_reads(self):
+        client = self._client()
+        self.assertEqual(client.api_key, "test-key")
+        client.api_key = "other-key"
+        self.assertEqual(client.api_key, "other-key")
+        self.assertEqual(client.base_url, self.stub.base_url)
+        client.close()
+        self.assertTrue(client.is_closed)
+
+    def test_api_key_property_falls_back_to_resolution(self):
+        with mock.patch.object(vibe_client, "resolve_api_key", return_value="resolved-key"):
+            client = vibe_client.VibeClient(api_key=None)
+            self.assertEqual(client.api_key, "resolved-key")
+
     def test_list_models_reads_the_catalog(self):
         self.stub.models = [{"id": "mistral-large-4-0"}, {"id": "zai-glm-5-3"}]
         self.assertEqual(self._client().list_models(), ["mistral-large-4-0", "zai-glm-5-3"])
