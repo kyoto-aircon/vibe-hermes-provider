@@ -138,6 +138,33 @@ class OAuthTest(unittest.TestCase):
         self.assertEqual(tokens["id_token"], "id-3")
         exchange.assert_called_once()
 
+    def test_pkce_session_ignores_a_bare_callback_and_favicon(self):
+        import socket
+        import threading
+        import urllib.request
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        redirect = f"http://127.0.0.1:{port}/callback"
+        session = vibe_oauth.PKCELoginSession(
+            authorize_endpoint="https://auth.mistral.ai/oauth2/auth",
+            token_endpoint="https://auth.mistral.ai/oauth2/token",
+            redirect_uri=redirect,
+        )
+        self.addCleanup(session.close)
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(session.auth_url).query)["state"][0]
+        with mock.patch.object(vibe_oauth, "exchange_code", return_value={"id_token": "id-5"}) as exchange:
+            def hit():
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=5).read()
+                urllib.request.urlopen(redirect, timeout=5).read()
+                urllib.request.urlopen(f"{redirect}?code=abc&state={state}", timeout=5).read()
+            threading.Thread(target=hit, daemon=True).start()
+            tokens = session.wait_for_callback()
+        assert tokens is not None
+        self.assertEqual(tokens["id_token"], "id-5")
+        exchange.assert_called_once()
+
     def test_pkce_session_submit_code_accepts_a_pasted_url(self):
         session = vibe_oauth.PKCELoginSession(
             authorize_endpoint="https://auth.mistral.ai/oauth2/authorize",

@@ -39,6 +39,17 @@ USER_AGENT = "mistral-client-python/Mistral-Vibe/3.2.3"
 _discovery_cache: dict[str, dict[str, Any]] = {}
 
 
+def _log_callback(path: str) -> None:
+    """Append every loopback request to a small log, so a failed sign-in can be read back."""
+    try:
+        logs = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with (logs / "vibe-oauth.log").open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {path}\n")
+    except Exception:
+        pass
+
+
 def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
@@ -353,11 +364,21 @@ class PKCELoginSession:
                 pass
 
             def do_GET(self) -> None:  # noqa: N802
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                parts = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(parts.query)
+                code = (query.get("code") or [""])[0]
+                error = (query.get("error") or [""])[0]
+                _log_callback(self.path)
+                if not code and not error:
+                    # A favicon or a bare /callback: not the redirect. Ignore it so it
+                    # cannot be mistaken for the answer.
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 session._result = {
-                    "code": (query.get("code") or [""])[0],
+                    "code": code,
                     "state": (query.get("state") or [""])[0],
-                    "error": (query.get("error") or [""])[0],
+                    "error": error,
                 }
                 body = b"<html><body>Signed in to Vibe for Hermes. You can close this tab.</body></html>"
                 self.send_response(200)
@@ -405,7 +426,7 @@ class PKCELoginSession:
         if result.get("error"):
             raise RuntimeError(f"Vibe sign-in failed: {result['error']}")
         if not result.get("code"):
-            raise RuntimeError("Vibe sign-in returned no code.")
+            raise RuntimeError(f"Vibe sign-in returned no code (callback: {result}).")
         if result.get("state") and result["state"] != self._state:
             raise RuntimeError("Vibe sign-in state mismatch.")
         return self._exchange(result["code"])
