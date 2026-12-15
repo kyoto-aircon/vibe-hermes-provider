@@ -99,8 +99,41 @@ Provider id: `vibe`. Aliases kept so older commands keep working: `vibe-acp`,
 The list comes from your account, not from this repo: `mistral-large-4-0`,
 `zai-glm-5-3`, whatever your key offers right now. Two host seams read it —
 `fetch_models()` for the `/model` picker and the Desktop model list, `discover_models()`
-for `hermes model` setup — and both share one read, cached for 60 seconds. When the
-list cannot be fetched it is empty rather than invented.
+for `hermes model` setup — and both share one read, cached for 60 seconds. Only models
+whose `capabilities.completion_chat` is true are offered (the same endpoint also lists
+embeddings, OCR, TTS and transcription models), and each row is annotated with its
+context length, vision and reasoning support. When the list cannot be fetched the
+curated `fallback_models` are shown instead.
+
+Short aliases work in `/model`: `vibe`, `large`, `glm`, `glm-flash`, `deepseek`.
+
+### Reasoning effort
+
+Mistral validates `reasoning_effort` per model and answers a 400 that names the levels
+it accepts (`mistral-large-4-0`: low/medium/high; `zai-glm-5-3`: low/high/max;
+`mistral-vibe-cli-latest`: none/high). The client reads that list, remembers it for the
+process, clamps the requested level to the nearest weaker supported one (never
+escalating, `none` never a downgrade target), and retries once. `supported_reasoning_efforts`
+and `setup_reasoning_efforts` expose the learned levels to Hermes.
+
+## How it compares
+
+The other Mistral Vibe providers for Hermes, as of December 2026:
+
+| | **this plugin** | nebneo/hermes-mistral-vibe | Thorballer/hermes-mistral-acp | WyliGr (archived) |
+|---|---|---|---|---|
+| How it talks to Mistral | direct HTTP, stdlib only | direct HTTP via `httpx` + `openai` | local `vibe-acp` subprocess | docs + sign-in script |
+| Vibe attribution (`metadata`, `x-affinity`, Vibe UA) | yes | no | via Vibe itself | no |
+| Credential | Vibe OIDC sign-in (ID token) or API key | Vibe console API key | Vibe's own sign-in | Vibe console API key |
+| Headless sign-in | device code, automatic | `--no-browser` flag | n/a | script |
+| Desktop Providers card | yes, in-app PKCE | no | no | no |
+| Model picker | live, chat models only, annotated | live, chat models only | 4 fixed models | n/a |
+| `reasoning_effort` | learned per model from Mistral's 400, clamped, retried | hardcoded table | n/a | n/a |
+| Reasoning display | `thinking` chunks → `reasoning_content` | not documented | n/a | n/a |
+| Retries on 429/5xx | yes, honours `Retry-After` | retries disabled | n/a | n/a |
+| Vision | yes | not documented | no | n/a |
+| Platforms | Windows, macOS, Linux (CI matrix) | macOS/Linux/Windows | macOS only | any |
+| Needs Vibe installed | no (direct mode) | no | yes, pinned 2.24.5 | no |
 
 ## Verify your own billing
 

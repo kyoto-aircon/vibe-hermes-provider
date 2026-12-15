@@ -55,6 +55,7 @@ _AUTH_TOKENS = (
 _MODELS_TTL_SECONDS = 60.0
 _models_cache: list[str] = []
 _models_cached_at = 0.0
+_notes_cache: dict[str, str] = {}
 
 
 def _settings() -> dict[str, Any]:
@@ -145,18 +146,24 @@ def _live_model_ids() -> list[str] | None:
     the setup flow's ``discover_models``. The cache keeps that to one request, and the
     short lifetime means a new model shows up a minute later.
     """
-    global _models_cache, _models_cached_at
+    global _models_cache, _models_cached_at, _notes_cache
     if _models_cache and time.monotonic() - _models_cached_at < _MODELS_TTL_SECONDS:
         return list(_models_cache)
+    notes: dict[str, str] = {}
     try:
         if _mode() == "acp":
             ids = list(VibeACPClient().list_models())
         else:
-            ids = list(_client.VibeClient().list_models())
+            client = _client.VibeClient()
+            ids = list(client.list_models())
+            try:
+                notes = client.model_notes()
+            except Exception:
+                notes = {}
     except Exception:
         return None
     if ids:
-        _models_cache, _models_cached_at = ids, time.monotonic()
+        _models_cache, _models_cached_at, _notes_cache = ids, time.monotonic(), notes
     return ids or None
 
 
@@ -310,7 +317,11 @@ class VibeProfile(ProviderProfile):
         ids = _live_model_ids()
         if not ids:
             return None
-        return [{"id": model_id, "label": model_id, "note": ""} for model_id in ids]
+        return [{"id": model_id, "label": model_id, "note": _notes_cache.get(model_id, "")} for model_id in ids]
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        """Levels Mistral accepts for *model*, once a 400 has told us; None while unknown."""
+        return _client.supported_efforts(model)
 
 
 register_provider(
@@ -339,6 +350,17 @@ register_provider(
         account_status=_account_status,
         start_pkce_login=_start_pkce_login,
         disconnect_account=_disconnect_account,
+        # Reasoning levels per model, learned from Mistral's own 400 and clamped in the client.
+        setup_reasoning_efforts=_client.supported_efforts,
+        # Shown in the picker when the live list cannot be fetched; tool-calling chat models only.
+        fallback_models=("mistral-vibe-cli-latest", "mistral-large-4-0", "zai-glm-5-3", "deepseek-v4-1-flash-1017"),
+        model_aliases={
+            "vibe": "mistral-vibe-cli-latest",
+            "large": "mistral-large-4-0",
+            "glm": "zai-glm-5-3",
+            "glm-flash": "zai-glm-5-3-flash",
+            "deepseek": "deepseek-v4-1-flash-1017",
+        },
         supports_health_check=True,
         supports_vision=True,
         supports_streaming=True,

@@ -238,6 +238,72 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(self._client().list_models(), ["mistral-large-4-0", "zai-glm-5-3"])
         self.assertEqual(self.stub.requests[-1]["path"], "/v1/models")
 
+    def test_list_models_offers_chat_models_only(self):
+        self.stub.models = [
+            {"id": "mistral-large-4-0", "capabilities": {"completion_chat": True}},
+            {"id": "mistral-embed", "capabilities": {"completion_chat": False}},
+            {"id": "voxtral-mini-tts-latest", "capabilities": {"completion_chat": False}},
+            {"id": "mystery"},
+        ]
+        self.assertEqual(self._client().list_models(), ["mistral-large-4-0", "mystery"])
+        self.assertEqual(len(self._client().list_models(chat_only=False)), 4)
+
+    def test_model_notes_describe_context_vision_and_reasoning(self):
+        self.stub.models = [
+            {"id": "mistral-large-4-0", "max_context_length": 1048576,
+             "capabilities": {"completion_chat": True, "vision": True, "reasoning": True}},
+            {"id": "old-model", "max_context_length": 131072, "deprecation": "2027-01-01T00:00:00Z",
+             "capabilities": {"completion_chat": True}},
+        ]
+        notes = self._client().model_notes()
+        self.assertEqual(notes["mistral-large-4-0"], "1M ctx · vision · reasoning")
+        self.assertEqual(notes["old-model"], "131k ctx · deprecated")
+
+    def test_supported_efforts_are_parsed_from_both_mistral_messages(self):
+        enum_shape = (
+            "reasoning_effort none is not supported for this model, supported values: "
+            "[<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, <ReasoningEffort.medium: 'medium'>]"
+        )
+        list_shape = "reasoning_effort 'medium' is not supported for this model; supported values: ['low', 'high', 'max']"
+        self.assertEqual(vibe_client.parse_supported_efforts(enum_shape), ("low", "medium", "high"))
+        self.assertEqual(vibe_client.parse_supported_efforts(list_shape), ("low", "high", "max"))
+        self.assertEqual(vibe_client.parse_supported_efforts("some other 400"), ())
+
+    def test_clamp_effort_never_escalates_and_skips_none(self):
+        self.assertEqual(vibe_client.clamp_effort("xhigh", ("low", "medium", "high")), "high")
+        self.assertEqual(vibe_client.clamp_effort("medium", ("low", "high", "max")), "low")
+        self.assertEqual(vibe_client.clamp_effort("minimal", ("low", "high")), "low")
+        self.assertEqual(vibe_client.clamp_effort("none", ("low", "high")), "low")
+        self.assertEqual(vibe_client.clamp_effort("high", ("low", "high")), "high")
+        self.assertEqual(vibe_client.clamp_effort("weird", ("low", "high")), "weird")
+
+    def test_a_400_teaches_the_levels_clamps_and_retries_once(self):
+        self.stub.status = 400
+        self.stub.body = json.dumps({"message": "reasoning_effort 'medium' is not supported for this model; "
+                                                "supported values: ['low', 'high', 'max']"}).encode()
+        client = self._client()
+        with mock.patch.dict(vibe_client._effort_vocab, {}, clear=True):
+            with self.assertRaises(vibe_client.VibeAPIError):
+                client.chat.completions.create(model="zai-glm-5-3", messages=[], reasoning_effort="medium")
+            self.assertEqual(vibe_client.supported_efforts("zai-glm-5-3"), ("low", "high", "max"))
+            self.assertEqual(self.stub.requests[-1]["body"]["reasoning_effort"], "low")
+            self.stub.status = 200
+            self.stub.body = json.dumps(
+                {"model": "zai-glm-5-3", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+            ).encode()
+            client.chat.completions.create(model="zai-glm-5-3", messages=[], reasoning_effort="medium")
+        self.assertEqual(self.stub.requests[-1]["body"]["reasoning_effort"], "low")
+
+    def test_429_is_retried_then_succeeds(self):
+        self.stub.status = 429
+        self.stub.body = b'{"message": "rate limited"}'
+        client = self._client()
+        with mock.patch.object(vibe_client.time, "sleep") as sleep:
+            with self.assertRaises(vibe_client.VibeAPIError):
+                client.chat.completions.create(model="m", messages=[])
+        self.assertEqual(sleep.call_count, vibe_client._MAX_RETRIES)
+        self.assertEqual(len(self.stub.requests), vibe_client._MAX_RETRIES + 1)
+
     def test_resolve_api_key_order(self):
         with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
             self.assertEqual(vibe_client.resolve_api_key({"api_key": "setting-key"}), "setting-key")

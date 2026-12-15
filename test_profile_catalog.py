@@ -104,10 +104,12 @@ class CatalogSeamTest(unittest.TestCase):
         self.profile = registered[0]
         self.plugin._models_cache = []
         self.plugin._models_cached_at = 0.0
+        self.plugin._notes_cache = {}
 
     def _direct(self, ids=("alpha", "beta")):
         client = mock.Mock()
         client.list_models.return_value = list(ids)
+        client.model_notes.return_value = {"alpha": "1M ctx · vision · reasoning"}
         return mock.patch.object(self.plugin._client, "VibeClient", return_value=client)
 
     def test_picker_reads_the_live_ids_in_direct_mode(self):
@@ -197,7 +199,21 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertEqual(tuple(self.profile.env_vars), ("MISTRAL_API_KEY",))
         self.assertTrue(self.profile.supports_vision)
         self.assertTrue(callable(self.profile.auth_handler))
-        self.assertEqual(tuple(self.profile.fallback_models), ())
+        self.assertIn("mistral-vibe-cli-latest", self.profile.fallback_models)
+        self.assertEqual(self.profile.model_aliases["large"], "mistral-large-4-0")
+        self.assertTrue(callable(self.profile.setup_reasoning_efforts))
+
+    def test_setup_picker_rows_carry_the_model_notes(self):
+        with self._direct():
+            rows = self.profile.discover_models()
+        self.assertEqual(rows[0]["note"], "1M ctx · vision · reasoning")
+        self.assertEqual(rows[1]["note"], "")
+
+    def test_reasoning_efforts_are_declared_once_learned(self):
+        self.assertIsNone(self.profile.supported_reasoning_efforts("m"))
+        with mock.patch.dict(self.plugin._client._effort_vocab, {"m": ("low", "high")}):
+            self.assertEqual(self.profile.supported_reasoning_efforts("m"), ("low", "high"))
+            self.assertEqual(self.profile.setup_reasoning_efforts("m"), ("low", "high"))
 
     def test_accounts_card_is_declared_for_the_desktop_providers_page(self):
         card = self.profile.account_card

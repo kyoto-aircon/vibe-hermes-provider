@@ -17,7 +17,9 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -33,6 +35,66 @@ MISSING_KEY_HINT = (
     "Set your Mistral API key (hermes config set plugins.entries.hermes-vibe.settings.api_key <key>), "
     "run 'hermes auth add vibe' to sign in, or export MISTRAL_API_KEY."
 )
+
+#: The reasoning ladder, weakest to strongest (Hermes' own order).
+EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: model id -> the levels Mistral said it accepts, learned from a 400 and kept for the process.
+_effort_vocab: dict[str, tuple[str, ...]] = {}
+_MAX_RETRIES = 2
+_RETRY_STATUSES = (429, 500, 502, 503, 504)
+_CATALOG_TTL_SECONDS = 60.0
+
+
+def _capabilities(row: dict[str, Any]) -> dict[str, Any]:
+    capabilities = row.get("capabilities")
+    return capabilities if isinstance(capabilities, dict) else {}
+
+
+def parse_supported_efforts(message: str) -> tuple[str, ...]:
+    """The supported levels named in Mistral's 400 message.
+
+    Two shapes seen live::
+
+        reasoning_effort none is not supported for this model, supported values:
+            [<ReasoningEffort.high: 'high'>, <ReasoningEffort.low: 'low'>, ...]
+        reasoning_effort 'medium' is not supported for this model; supported values: ['low', 'high', 'max']
+    """
+    if "reasoning_effort" not in message or "supported values" not in message:
+        return ()
+    tail = message.split("supported values", 1)[1]
+    found = set(re.findall(r"'([a-z]+)'", tail))
+    return tuple(level for level in EFFORT_LADDER if level in found)
+
+
+def clamp_effort(effort: Any, supported: tuple[str, ...] | list[str] | None) -> Any:
+    """Nearest weaker supported level, never escalating; the floor when nothing is weaker.
+
+    Mirrors ``agent.reasoning_effort.clamp_effort``: an unknown level passes through, and
+    ``none`` is never a degradation target for an enabled ask.
+    """
+    requested = str(effort or "").strip().lower()
+    levels = [str(level).strip().lower() for level in (supported or ()) if str(level).strip().lower() in EFFORT_LADDER]
+    if not requested or not levels or requested in levels or requested not in EFFORT_LADDER:
+        return effort
+    candidates = [level for level in levels if level != "none"] or levels
+    index = EFFORT_LADDER.index(requested)
+    weaker = [level for level in candidates if EFFORT_LADDER.index(level) < index]
+    return max(weaker, key=EFFORT_LADDER.index) if weaker else min(candidates, key=EFFORT_LADDER.index)
+
+
+def supported_efforts(model: str | None) -> tuple[str, ...] | None:
+    """What this process has learned about *model*'s reasoning levels, or None."""
+    return _effort_vocab.get(str(model or ""))
+
+
+def _retry_delay(headers: Any, attempt: int) -> float:
+    try:
+        after = float(headers.get("Retry-After")) if headers is not None else None
+    except (TypeError, ValueError):
+        after = None
+    if after is not None and after >= 0:
+        return min(after, 30.0)
+    return min(0.5 * (2 ** (attempt - 1)), 8.0)
 
 
 class VibeAPIError(RuntimeError):
@@ -285,6 +347,8 @@ class VibeClient:
         self._settings = settings
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
         self.is_closed = False
+        self._catalog: list[dict[str, Any]] = []
+        self._catalog_at = 0.0
 
     # ── credential / headers ──────────────────────────────────────────────
 
@@ -321,7 +385,7 @@ class VibeClient:
         if temperature is not None:
             payload["temperature"] = temperature
         if reasoning_effort:
-            payload["reasoning_effort"] = reasoning_effort
+            payload["reasoning_effort"] = clamp_effort(reasoning_effort, supported_efforts(model))
         for key in ("max_tokens", "top_p", "stop", "random_seed", "response_format", "presence_penalty", "frequency_penalty"):
             if extra.get(key) is not None:
                 payload[key] = extra[key]
@@ -329,24 +393,45 @@ class VibeClient:
 
     def _open(self, payload: dict[str, Any], *, stream: bool, timeout: Any) -> Any:
         url = f"{self.base_url}/chat/completions"
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=self._headers(stream=stream),
-            method="POST",
-        )
-        try:
-            return urllib.request.urlopen(request, timeout=_effective_timeout(timeout, self.timeout))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
-            if exc.code == 401:
-                raise VibeAuthError(
-                    f"Mistral rejected the credential (401). {MISSING_KEY_HINT} {body[:300]}",
-                    status=401, body=body,
-                ) from exc
-            raise VibeAPIError(f"Mistral API error {exc.code}: {body[:500]}", status=exc.code, body=body) from exc
-        except urllib.error.URLError as exc:
-            raise VibeAPIError(f"Could not reach Mistral API at {url}: {exc.reason}") from exc
+        attempt = 0
+        while True:
+            attempt += 1
+            request = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=self._headers(stream=stream),
+                method="POST",
+            )
+            try:
+                return urllib.request.urlopen(request, timeout=_effective_timeout(timeout, self.timeout))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")
+                if exc.code == 401:
+                    raise VibeAuthError(
+                        f"Mistral rejected the credential (401). {MISSING_KEY_HINT} {body[:300]}",
+                        status=401, body=body,
+                    ) from exc
+                # A model rejects levels it does not know (400, "supported values: [...]").
+                # Learn the vocabulary, clamp to the nearest weaker level, and retry once.
+                if exc.code == 400 and attempt == 1:
+                    supported = parse_supported_efforts(body)
+                    model = str(payload.get("model") or "")
+                    if supported and model:
+                        _effort_vocab[model] = supported
+                        current = payload.get("reasoning_effort")
+                        clamped = clamp_effort(current, supported)
+                        if clamped != current:
+                            payload["reasoning_effort"] = clamped
+                            continue
+                if exc.code in _RETRY_STATUSES and attempt <= _MAX_RETRIES:
+                    time.sleep(_retry_delay(exc.headers, attempt))
+                    continue
+                raise VibeAPIError(f"Mistral API error {exc.code}: {body[:500]}", status=exc.code, body=body) from exc
+            except urllib.error.URLError as exc:
+                if attempt <= _MAX_RETRIES:
+                    time.sleep(_retry_delay(None, attempt))
+                    continue
+                raise VibeAPIError(f"Could not reach Mistral API at {url}: {exc.reason}") from exc
 
     # ── responses ─────────────────────────────────────────────────────────
 
@@ -453,7 +538,16 @@ class VibeClient:
 
     # ── models ────────────────────────────────────────────────────────────
 
-    def list_models(self, *, timeout: float = 15.0) -> list[str]:
+    def model_catalog(self, *, timeout: float = 15.0, refresh: bool = False) -> list[dict[str, Any]]:
+        """The account's live ``/v1/models`` rows, cached for a minute.
+
+        Each row carries ``capabilities`` (``completion_chat``, ``function_calling``,
+        ``reasoning``, ``vision``), ``max_context_length``, ``aliases`` and
+        ``deprecation`` — enough to filter the picker and annotate it without guessing.
+        """
+        now = time.monotonic()
+        if not refresh and self._catalog and now - self._catalog_at < _CATALOG_TTL_SECONDS:
+            return list(self._catalog)
         request = urllib.request.Request(
             f"{self.base_url}/models",
             headers={
@@ -467,4 +561,40 @@ class VibeClient:
                 obj = json.loads(response.read().decode("utf-8", "replace"))
         except Exception:
             return []
-        return [str(m["id"]) for m in (obj.get("data") or []) if isinstance(m, dict) and m.get("id")]
+        rows = [m for m in (obj.get("data") or []) if isinstance(m, dict) and m.get("id")]
+        if rows:
+            self._catalog, self._catalog_at = rows, now
+        return rows
+
+    def list_models(self, *, timeout: float = 15.0, chat_only: bool = True) -> list[str]:
+        """Model ids the picker offers: chat models only, unless ``chat_only=False``.
+
+        ``/v1/models`` also lists embeddings, OCR, TTS and transcription models; offering
+        those in the picker only produces a 400 on the first turn.
+        """
+        rows = self.model_catalog(timeout=timeout)
+        ids: list[str] = []
+        for row in rows:
+            if chat_only and _capabilities(row).get("completion_chat") is False:
+                continue
+            ids.append(str(row["id"]))
+        return ids
+
+    def model_notes(self, *, timeout: float = 15.0) -> dict[str, str]:
+        """One short annotation per model for the setup picker: context, vision, reasoning."""
+        notes: dict[str, str] = {}
+        for row in self.model_catalog(timeout=timeout):
+            capabilities = _capabilities(row)
+            parts: list[str] = []
+            context = row.get("max_context_length")
+            if isinstance(context, int) and context > 0:
+                parts.append(f"{context // 1000}k ctx" if context < 1_000_000 else f"{context // 1_000_000}M ctx")
+            if capabilities.get("vision"):
+                parts.append("vision")
+            if capabilities.get("reasoning"):
+                parts.append("reasoning")
+            if row.get("deprecation"):
+                parts.append("deprecated")
+            if parts:
+                notes[str(row["id"])] = " · ".join(parts)
+        return notes
