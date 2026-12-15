@@ -30,6 +30,8 @@ from typing import Any, Iterator
 DEFAULT_BASE_URL = "https://api.mistral.ai/v1"
 DEFAULT_VIBE_VERSION = "3.2.3"
 ENV_KEY = "MISTRAL_API_KEY"
+#: Where the Desktop's secret field (``config_schema`` ``api_key``) writes the key.
+VIBE_ENV_KEY = "VIBE_API_KEY"
 PLUGIN_ID = "hermes-vibe"
 MISSING_KEY_HINT = (
     "Set your Mistral API key (hermes config set plugins.entries.hermes-vibe.settings.api_key <key>), "
@@ -193,6 +195,10 @@ def vibe_native_key(settings: dict[str, Any] | None = None) -> str:
     key = str((settings or {}).get("api_key") or "").strip()
     if key:
         return key
+    # The Desktop's secret field writes .env, not config.yaml.
+    env_key = os.getenv(VIBE_ENV_KEY, "").strip()
+    if env_key:
+        return env_key
     try:
         oauth = _sibling("vibe_oauth")
     except Exception:

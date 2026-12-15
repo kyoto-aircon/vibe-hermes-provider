@@ -304,6 +304,13 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, vibe_client._MAX_RETRIES)
         self.assertEqual(len(self.stub.requests), vibe_client._MAX_RETRIES + 1)
 
+    def test_vibe_api_key_env_beats_the_console_key(self):
+        with mock.patch.dict("os.environ", {"VIBE_API_KEY": "desktop-key"}, clear=False), \
+             mock.patch.object(vibe_client, "_sibling") as sibling:
+            sibling.return_value.load_console_key.return_value = "console-key"
+            self.assertEqual(vibe_client.vibe_native_key({}), "desktop-key")
+            self.assertEqual(vibe_client.resolve_api_key({}), "desktop-key")
+
     def test_env_key_fallback_can_be_switched_off(self):
         with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "env-key"}, clear=False):
             with mock.patch.object(vibe_client, "_sibling", side_effect=ImportError):

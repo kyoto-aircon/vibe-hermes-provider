@@ -159,6 +159,17 @@ class CatalogSeamTest(unittest.TestCase):
             client = self.profile.create_client(api_key="plain-api-key", base_url="https://api.mistral.ai/v1")
         self.assertIsNone(client._api_key)
 
+    def test_manifest_declares_the_settings_schema(self):
+        """The Desktop/TUI Plugins hub and `hermes plugins config` render config_schema."""
+        import pathlib
+
+        text = (pathlib.Path(__file__).parent / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertIn("config_schema:", text)
+        self.assertIn("choices: [direct, acp]", text)
+        self.assertIn("env_key_fallback:", text)
+        self.assertIn("env: VIBE_API_KEY", text)
+        self.assertIn("secret: true", text)
+
     def test_credential_source_names_what_would_be_used(self):
         with mock.patch.object(self.plugin, "_settings", return_value={}), \
              mock.patch.object(self.plugin._oauth, "load_console_key", return_value="vibe-key"), \
@@ -224,7 +235,7 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertEqual(self.profile.name, "vibe")
         self.assertEqual(self.profile.auth_type, "api_key")
         self.assertEqual(self.profile.base_url, "https://api.mistral.ai/v1")
-        self.assertEqual(tuple(self.profile.env_vars), ("MISTRAL_API_KEY",))
+        self.assertEqual(tuple(self.profile.env_vars), ("MISTRAL_API_KEY", "VIBE_API_KEY"))
         self.assertTrue(self.profile.supports_vision)
         self.assertTrue(callable(self.profile.auth_handler))
         self.assertIn("mistral-vibe-cli-latest", self.profile.fallback_models)

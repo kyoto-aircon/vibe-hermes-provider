@@ -289,6 +289,9 @@ def _credential_source() -> tuple[str, str]:
     settings = _settings()
     if str(settings.get("api_key") or "").strip():
         return "plugin api_key setting", str(settings["api_key"]).strip()
+    vibe_env = str(_client.os.getenv(_client.VIBE_ENV_KEY, "") or "").strip()
+    if vibe_env:
+        return f"{_client.VIBE_ENV_KEY} (Desktop key field)", vibe_env
     if key := _oauth.load_console_key():
         return "Vibe API key (console sign-in)", key
     if tokens := _oauth.load_tokens():
@@ -403,7 +406,7 @@ register_provider(
         display_name="Mistral Vibe",
         description="Mistral's API with Vibe's credential and attribution: Hermes' loop, tools and context.",
         signup_url="https://console.mistral.ai/",
-        env_vars=("MISTRAL_API_KEY",),
+        env_vars=("MISTRAL_API_KEY", "VIBE_API_KEY"),
         base_url=_client.DEFAULT_BASE_URL,
         auth_type="api_key",
         auth_handler=_auth_handler,

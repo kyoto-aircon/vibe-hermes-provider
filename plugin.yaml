@@ -8,3 +8,28 @@ description: >-
 author: kyoto-aircon
 license: MIT
 requires_hermes: ">=0.23.4"
+config_schema:
+  mode:
+    type: str
+    label: Mode
+    description: >-
+      direct talks to Mistral's API from Hermes with Vibe's credential and
+      attribution (no Vibe install needed). acp runs the stock vibe-acp binary
+      over ACP instead.
+    choices: [direct, acp]
+    default: direct
+  env_key_fallback:
+    type: bool
+    label: Fall back to MISTRAL_API_KEY
+    description: >-
+      Allow the ordinary MISTRAL_API_KEY to be used when no Vibe credential is
+      signed in. Turn off to keep this provider off the key other tools (TTS,
+      embeddings, scripts) share — it will then only ever use a Vibe credential.
+    default: true
+  api_key:
+    secret: true
+    env: VIBE_API_KEY
+    label: Mistral API key
+    description: >-
+      A key stored in Hermes' .env as VIBE_API_KEY, used before any sign-in.
+      Leave empty to use the Vibe console sign-in or the OIDC sign-in instead.
