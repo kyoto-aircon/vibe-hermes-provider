@@ -173,6 +173,52 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(completion.choices[0].finish_reason, "tool_calls")
         self.assertEqual(completion.usage.total_tokens, 7)
 
+    def test_stream_splits_thinking_chunks_into_reasoning(self):
+        self.stub.sse = [
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "17*23"}]}]}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": " is 391"}]}]}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {"content": [
+                {"type": "text", "text": "391"}]}}]}),
+            _sse({"model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            b"data: [DONE]\n\n",
+        ]
+        chunks = list(self._client().chat.completions.create(model="m", messages=[], stream=True))
+        text = "".join(c.choices[0].delta.content or "" for c in chunks if c.choices)
+        thinking = "".join(c.choices[0].delta.reasoning_content or "" for c in chunks if c.choices)
+        self.assertEqual(text, "391")
+        self.assertEqual(thinking, "17*23 is 391")
+        self.assertTrue(all(isinstance(c.choices[0].delta.content, (str, type(None))) for c in chunks if c.choices))
+
+    def test_reasoning_replay_is_sent_as_thinking_chunks(self):
+        self.stub.body = json.dumps(
+            {"model": "m", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+        ).encode()
+        self._client().chat.completions.create(
+            model="m",
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "reasoning_content": "they greeted me"},
+                {"role": "user", "content": "say ok"},
+            ],
+        )
+        sent = self.stub.requests[-1]["body"]["messages"][1]
+        self.assertNotIn("reasoning_content", sent)
+        self.assertEqual(sent["content"][0]["type"], "thinking")
+        self.assertEqual(sent["content"][0]["thinking"][0]["text"], "they greeted me")
+        self.assertEqual(sent["content"][1], {"type": "text", "text": "hello"})
+
+    def test_non_stream_thinking_chunks_become_reasoning(self):
+        self.stub.body = json.dumps(
+            {"model": "m", "choices": [{"message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                {"type": "text", "text": "answer"}]}, "finish_reason": "stop"}]}
+        ).encode()
+        message = self._client().chat.completions.create(model="m", messages=[]).choices[0].message
+        self.assertEqual(message.content, "answer")
+        self.assertEqual(message.reasoning_content, "hmm")
+
     def test_401_raises_auth_error_with_hint(self):
         self.stub.status = 401
         self.stub.body = b'{"message": "Unauthorized"}'

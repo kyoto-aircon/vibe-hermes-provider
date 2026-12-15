@@ -29,7 +29,9 @@ captured from a real `vibe -p` request. Hermes stays the agent.
   OpenAI-shaped request to `https://api.mistral.ai/v1/chat/completions` and turns the
   SSE stream back into OpenAI chunks. Native tool calls, real token streaming, real
   usage (so `/context` and compaction work), vision. No subprocess, no Vibe session,
-  no Vibe state touched.
+  no Vibe state touched. Mistral's `thinking` content chunks are surfaced as
+  `reasoning_content` (so Hermes shows the model's reasoning) and replayed back as
+  thinking chunks, since Mistral rejects `reasoning_content` on input.
 - **`acp` (fallback)** — the original stock `vibe-acp` over stdio. Set it with
   `hermes config set plugins.entries.hermes-vibe.settings.mode acp`.
 

@@ -183,19 +183,78 @@ def _tool_call_deltas(raw: Any) -> list[SimpleNamespace] | None:
     return out or None
 
 
+def _split_content(value: Any) -> tuple[str | None, str | None]:
+    """Mistral sends ``content`` as a string or as a list of typed chunks.
+
+    ``{"type": "thinking", "thinking": [{"type": "text", "text": "..."}]}`` is the
+    model's reasoning, ``{"type": "text", "text": "..."}`` the answer. Hermes wants the
+    answer in ``content`` and the reasoning in ``reasoning_content``.
+    """
+    if value is None or isinstance(value, str):
+        return value, None
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list):
+        return str(value), None
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    for chunk in value:
+        if isinstance(chunk, str):
+            text_parts.append(chunk)
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("type") == "thinking":
+            inner = chunk.get("thinking")
+            if isinstance(inner, str):
+                thinking_parts.append(inner)
+            elif isinstance(inner, list):
+                for piece in inner:
+                    if isinstance(piece, dict) and isinstance(piece.get("text"), str):
+                        thinking_parts.append(piece["text"])
+                    elif isinstance(piece, str):
+                        thinking_parts.append(piece)
+        elif isinstance(chunk.get("text"), str):
+            text_parts.append(chunk["text"])
+    return ("".join(text_parts) or None), ("".join(thinking_parts) or None)
+
+
+def _wire_message(message: Any) -> Any:
+    """One message in the shape Mistral accepts.
+
+    Hermes replays reasoning as ``reasoning_content`` on assistant messages, which
+    Mistral rejects (422 extra_forbidden). Mistral's own shape is a ``content`` list of
+    typed chunks, so the reasoning goes back as a thinking chunk.
+    """
+    if not isinstance(message, dict):
+        return message
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
+    cleaned = {key: value for key, value in message.items() if key not in ("reasoning_content", "reasoning", "reasoning_details")}
+    if reasoning and cleaned.get("role") == "assistant":
+        content = cleaned.get("content")
+        chunks: list[dict[str, Any]] = [{"type": "thinking", "thinking": [{"type": "text", "text": str(reasoning)}]}]
+        if isinstance(content, str) and content:
+            chunks.append({"type": "text", "text": content})
+        elif isinstance(content, list):
+            chunks.extend(content)
+        cleaned["content"] = chunks
+    return cleaned
+
+
 def _chunk_from_wire(obj: dict[str, Any]) -> SimpleNamespace:
     choices: list[SimpleNamespace] = []
     for choice in obj.get("choices") or []:
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta") or {}
-        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        content, thinking = _split_content(delta.get("content"))
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning") or thinking
         choices.append(
             SimpleNamespace(
                 index=choice.get("index", 0),
                 delta=SimpleNamespace(
                     role=delta.get("role"),
-                    content=delta.get("content"),
+                    content=content,
                     tool_calls=_tool_call_deltas(delta.get("tool_calls")),
                     reasoning_content=reasoning,
                     reasoning=reasoning,
@@ -251,7 +310,7 @@ class VibeClient:
     def _payload(self, *, model, messages, tools, tool_choice, stream, temperature, reasoning_effort, extra) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
-            "messages": list(messages or []),
+            "messages": [_wire_message(message) for message in (messages or [])],
             "stream": bool(stream),
             "metadata": attribution_metadata(self.session_id),
         }
@@ -335,11 +394,13 @@ class VibeClient:
                 if isinstance(call, dict)
             ] or None
         reasoning = message.get("reasoning_content") or message.get("reasoning")
+        content, thinking = _split_content(message.get("content"))
+        reasoning = reasoning or thinking
         return SimpleNamespace(
             choices=[
                 SimpleNamespace(
                     message=SimpleNamespace(
-                        content=message.get("content"),
+                        content=content,
                         tool_calls=tool_calls,
                         reasoning=reasoning,
                         reasoning_content=reasoning,
