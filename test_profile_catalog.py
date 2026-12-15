@@ -237,6 +237,7 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertEqual(self.profile.base_url, "https://api.mistral.ai/v1")
         self.assertEqual(tuple(self.profile.env_vars), ("MISTRAL_API_KEY", "VIBE_API_KEY"))
         self.assertTrue(self.profile.supports_vision)
+        self.assertTrue(self.profile.strict_client)
         self.assertTrue(callable(self.profile.auth_handler))
         self.assertIn("mistral-vibe-cli-latest", self.profile.fallback_models)
         self.assertEqual(self.profile.model_aliases["large"], "mistral-large-4-0")

@@ -361,7 +361,7 @@ def _auth_handler(action: str, args: Any = None) -> bool:
 
 class VibeProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
-        for key in ("command", "args", "acp_command", "acp_args"):
+        for key in ("command", "args", "acp_command", "acp_args", "auxiliary_chain"):
             client_kwargs.pop(key, None)
         if _mode() == "acp":
             return VibeACPClient(**client_kwargs)
@@ -437,6 +437,11 @@ register_provider(
         supports_health_check=True,
         supports_vision=True,
         supports_streaming=True,
+        # create_client owns the transport: without this the auxiliary api-key chain skips
+        # the profile and falls back to a plain OpenAI client, which passes Mistral's typed
+        # content chunks through raw — session titling then dies on
+        # "'list' object has no attribute 'strip'".
+        strict_client=True,
         # ACP fallback (settings.mode = "acp") still resolves the binary per spawn.
         process_command=_bin.find_vibe_acp() or _bin.BIN_NAME,
         process_command_env_vars=(_bin.ENV_OVERRIDE,),
