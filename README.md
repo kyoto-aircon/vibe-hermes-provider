@@ -73,6 +73,10 @@ hermes auth status vibe
 hermes auth logout vibe
 ```
 
+The provider also declares an **Accounts card**, so it appears on Hermes Desktop's
+Providers page with a *Sign in with Vibe* button that runs the same PKCE flow in-app
+(loopback listener on `127.0.0.1:8766`, pasted-code fallback if the port is busy).
+
 ## Select it
 
 ```sh
