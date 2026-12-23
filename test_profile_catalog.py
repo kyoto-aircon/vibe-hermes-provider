@@ -165,6 +165,7 @@ class CatalogSeamTest(unittest.TestCase):
 
         text = (pathlib.Path(__file__).parent / "plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("config_schema:", text)
+        self.assertIn("label: Mistral Vibe Provider", text)
         self.assertIn("choices: [direct, acp]", text)
         self.assertIn("env_key_fallback:", text)
         self.assertIn("env: VIBE_API_KEY", text)
