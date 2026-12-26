@@ -63,6 +63,7 @@ _notes_cache: dict[str, str] = {}
 _active_catalog_store: Any = None
 _active_catalog_scope: tuple[Path, str] | None = None
 _catalog_lock = threading.RLock()
+_catalog_fetch_locks: dict[tuple[Path, str], threading.Lock] = {}
 
 
 def _settings() -> dict[str, Any]:
@@ -243,38 +244,51 @@ def _live_catalog_rows(*, refresh: bool = False) -> list[dict[str, Any]] | None:
     return _chat_rows(rows)
 
 
+def _catalog_fetch_lock(scope: tuple[Path, str]) -> threading.Lock:
+    with _catalog_lock:
+        return _catalog_fetch_locks.setdefault(scope, threading.Lock())
+
+
 def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | None:
     """One shared snapshot for IDs, notes, and known reasoning metadata."""
     global _models_cache, _models_cached_at, _notes_cache
-    with _catalog_lock:
-        store = _get_catalog_store()
-        if not force_refresh:
-            entries = store.entries()
-            if entries:
-                return entries
-            seeded = read_core_disk_models()
-            if seeded is not None:
-                ids, age = seeded
-                rows = [{"id": model, "seeded_from_core": True} for model in ids]
-                if store.replace(rows, fetched_at=time.time() - age):
-                    return store.entries()
+    scope = _catalog_scope()
+    with _catalog_fetch_lock(scope):
+        with _catalog_lock:
+            store = _get_catalog_store()
+            if store is not None and _active_catalog_scope != scope:
+                return None
+            if not force_refresh:
+                entries = store.entries()
+                if entries:
+                    return entries
+                seeded = read_core_disk_models()
+                if seeded is not None:
+                    ids, age = seeded
+                    rows = [{"id": model, "seeded_from_core": True} for model in ids]
+                    if store.replace(rows, fetched_at=time.time() - age):
+                        return store.entries()
         try:
             rows = _live_catalog_rows(refresh=force_refresh)
         except Exception:
             rows = None
-        if rows:
-            if store.replace(rows):
-                entries = store.entries()
+        with _catalog_lock:
+            if _catalog_scope() != scope:
+                return None
+            store = _get_catalog_store()
+            if rows:
+                if store.replace(rows):
+                    entries = store.entries()
+                else:
+                    entries = store.load().entries()
             else:
                 entries = store.load().entries()
-        else:
-            entries = store.load().entries()
-        if entries:
-            _models_cache = [entry["id"] for entry in entries]
-            _models_cached_at = time.monotonic()
-            _notes_cache = {entry["id"]: entry.get("note", "") for entry in entries}
-            return entries
-        return None
+            if entries:
+                _models_cache = [entry["id"] for entry in entries]
+                _models_cached_at = time.monotonic()
+                _notes_cache = {entry["id"]: entry.get("note", "") for entry in entries}
+                return entries
+            return None
 
 
 def picker_catalog(force_refresh: bool = False) -> list[str] | None:
