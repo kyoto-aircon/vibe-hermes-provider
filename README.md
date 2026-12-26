@@ -154,7 +154,8 @@ whose `capabilities.completion_chat` is not false are offered (the endpoint also
 lists embeddings, OCR, TTS and transcription models). Picker rows retain exact
 model IDs and add readable labels plus concise context/vision/reasoning/deprecation
 notes. Cache files contain only a hashed credential identity and non-secret model
-metadata, never the credential itself.
+metadata, never the credential itself. OIDC token rotation keeps the same cache when
+issuer and subject are unchanged; different accounts and malformed tokens remain isolated.
 
 Short aliases work in `/model`: `vibe`, `large`, `glm`, `glm-flash`, `deepseek`.
 
@@ -167,7 +168,9 @@ by the catalog and levels learned from those 400 responses are cached per model 
 restarts. Normal thinking lookups and requests read only that cache; they do not fetch
 model capabilities or perform network I/O beyond the model request itself.
 `supported_reasoning_efforts` and `setup_reasoning_efforts` expose the tri-state result:
-unknown (`None`), no reasoning parameter (`()`), or known levels.
+unknown (`None`), no reasoning parameter (`()`), or known levels. An explicit empty
+result omits `reasoning_effort` from the outgoing request; an unknown result preserves
+the requested value for the existing pass-through/retry behavior.
 
 **Desktop limitation:** this Hermes version's Thinking menu reads core's declared
 per-model `reasoning_efforts`, not the plugin's `supported_reasoning_efforts` hook.
