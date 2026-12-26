@@ -258,6 +258,13 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertIsInstance(client, self.plugin._client.VibeClient)
         self.assertEqual(client.base_url, self.plugin._client.DEFAULT_BASE_URL)
 
+    def test_standalone_client_does_not_read_process_learned_levels(self):
+        self.plugin._client._effort_vocab["shared-model"] = ("low", "high")
+        client = self.plugin._client.VibeClient(api_key="test")
+        payload = client._payload(model="shared-model", messages=[], tools=None, tool_choice=None,
+                                  stream=False, temperature=None, reasoning_effort="max", extra={})
+        self.assertEqual(payload["reasoning_effort"], "max")
+
     def test_host_api_key_is_dropped_when_a_vibe_native_credential_exists(self):
         # Hermes resolves an api_key provider from .env / MISTRAL_API_KEY, which is the
         # ordinary API key and draws on the smaller API allowance.
@@ -369,9 +376,9 @@ class CatalogSeamTest(unittest.TestCase):
 
     def test_reasoning_efforts_are_declared_once_learned(self):
         self.assertIsNone(self.profile.supported_reasoning_efforts("m"))
-        with mock.patch.dict(self.plugin._client._effort_vocab, {"m": ("low", "high")}):
-            self.assertEqual(self.profile.supported_reasoning_efforts("m"), ("low", "high"))
-            self.assertEqual(self.profile.setup_reasoning_efforts("m"), ("low", "high"))
+        self.plugin.remember_model_efforts("m", ("low", "high"))
+        self.assertEqual(self.profile.supported_reasoning_efforts("m"), ("low", "high"))
+        self.assertEqual(self.profile.setup_reasoning_efforts("m"), ("low", "high"))
 
     def test_cached_reasoning_levels_are_per_model_and_never_fetch(self):
         from model_catalog import ModelCatalogStore
@@ -445,6 +452,118 @@ class CatalogSeamTest(unittest.TestCase):
         self.plugin._client._effort_vocab.clear()
         self.plugin.invalidate_catalog_cache()
         self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("low", "high"))
+
+    def test_refreshed_published_levels_replace_stale_learned_lookup(self):
+        with self._direct() as factory:
+            self.profile.picker_catalog(False)
+            self.plugin.remember_model_efforts("alpha", ("low",))
+            rows = self._rows(("alpha",))
+            rows[0]["reasoning_efforts"] = ["high", "max"]
+            factory.return_value.model_catalog.return_value = rows
+            self.profile.picker_catalog(True)
+
+            self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("high", "max"))
+
+    def test_process_learned_levels_do_not_leak_across_credentials(self):
+        self.plugin.remember_model_efforts("shared-model", ("low", "high"))
+        other_path = self.home / "cache" / "vibe" / "other.json"
+        with mock.patch.object(self.plugin, "_catalog_scope", return_value=(other_path, "credential-b")):
+            self.plugin.invalidate_catalog_cache()
+            with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+                self.assertIsNone(self.profile.supported_reasoning_efforts("shared-model"))
+            factory.assert_not_called()
+
+    def test_real_client_rejects_whole_malformed_refresh_before_metadata_changes(self):
+        from model_catalog import ModelCatalogStore
+        scenarios = {
+            "missing id": [
+                {"id": "alpha", "capabilities": {"completion_chat": True}, "reasoning_efforts": ["high"]},
+                {"note": "missing id"},
+            ],
+            "duplicate id": [
+                {"id": "alpha", "capabilities": {"completion_chat": True}, "reasoning_efforts": ["high"]},
+                {"id": "alpha", "capabilities": {"completion_chat": True}, "reasoning_efforts": ["max"]},
+            ],
+            "invalid capabilities": [
+                {"id": "alpha", "capabilities": [], "reasoning_efforts": ["high"]},
+            ],
+        }
+        for label, live_rows in scenarios.items():
+            with self.subTest(label=label):
+                cached = self._rows(("alpha", "beta"))
+                cached[0]["reasoning_efforts"] = ["low"]
+                ModelCatalogStore(*self.plugin._catalog_scope()).replace(cached)
+                self.plugin.invalidate_catalog_cache()
+                response = mock.MagicMock()
+                response.__enter__.return_value.read.return_value = json.dumps({"data": live_rows}).encode()
+                with mock.patch.object(self.plugin._client.urllib.request, "urlopen", return_value=response), \
+                     mock.patch.object(self.plugin._client, "resolve_api_key", return_value="test-key"):
+                    self.assertEqual(self.profile.picker_catalog(True), ["alpha", "beta"])
+                    self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("low",))
+
+    def test_real_client_valid_refresh_persists_published_levels(self):
+        from model_catalog import ModelCatalogStore
+        cached = self._rows(("alpha", "beta"))
+        cached[0]["reasoning_efforts"] = ["low"]
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(cached)
+        self.plugin.invalidate_catalog_cache()
+        live = self._rows(("alpha", "beta"))
+        live[0]["reasoning_efforts"] = ["high", "max"]
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({"data": live}).encode()
+        with mock.patch.object(self.plugin._client.urllib.request, "urlopen", return_value=response), \
+             mock.patch.object(self.plugin._client, "resolve_api_key", return_value="test-key"):
+            self.assertEqual(self.profile.picker_catalog(True), ["alpha", "beta"])
+        self.plugin.invalidate_catalog_cache()
+        self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("high", "max"))
+
+    def test_cold_fetch_does_not_import_process_levels_from_another_credential(self):
+        self.plugin._client._remember_efforts("alpha", ("low", "high"))
+        other_path = self.home / "cache" / "vibe" / "other.json"
+        with mock.patch.object(self.plugin, "_catalog_scope", return_value=(other_path, "credential-b")):
+            self.plugin.invalidate_catalog_cache()
+            with self._direct(("alpha",)):
+                self.assertEqual(self.profile.picker_catalog(False), ["alpha"])
+                self.assertIsNone(self.profile.supported_reasoning_efforts("alpha"))
+
+    def test_non_chat_row_does_not_persist_metadata_before_plugin_validation(self):
+        live = self._rows(("alpha", "embed"))
+        live[0]["reasoning_efforts"] = ["high"]
+        live[1]["capabilities"] = {"completion_chat": False}
+        live[1]["reasoning_efforts"] = ["max"]
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({"data": live}).encode()
+        with mock.patch.object(self.plugin._client.urllib.request, "urlopen", return_value=response), \
+             mock.patch.object(self.plugin._client, "resolve_api_key", return_value="test-key"):
+            self.assertEqual(self.profile.picker_catalog(True), ["alpha"])
+        self.plugin.invalidate_catalog_cache()
+        self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("high",))
+        self.assertIsNone(self.profile.supported_reasoning_efforts("embed"))
+
+    def test_client_metadata_learning_stays_with_the_client_credential(self):
+        from model_catalog import ModelCatalogStore
+        original_path, original_scope = self.plugin._catalog_scope()
+        ModelCatalogStore(original_path, original_scope).replace(self._rows(("alpha",)))
+        client = self.profile.create_client(api_key="test")
+        other_path = self.home / "cache" / "vibe" / "other.json"
+        ModelCatalogStore(other_path, "credential-b").replace(self._rows(("alpha",)))
+        with mock.patch.object(self.plugin, "_catalog_scope", return_value=(other_path, "credential-b")):
+            self.plugin.invalidate_catalog_cache()
+            self.assertTrue(client._remember_efforts("alpha", ("low", "high")))
+        self.plugin.invalidate_catalog_cache()
+        self.assertEqual(ModelCatalogStore(original_path, original_scope).load().efforts("alpha"), ("low", "high"))
+        self.assertIsNone(ModelCatalogStore(other_path, "credential-b").load().efforts("alpha"))
+
+    def test_client_write_after_refresh_retains_the_refreshed_catalog(self):
+        from model_catalog import ModelCatalogStore
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(self._rows(("alpha", "beta")))
+        client = self.profile.create_client(api_key="test")
+        with self._direct(("beta", "gamma")):
+            self.assertEqual(self.profile.picker_catalog(True), ["beta", "gamma"])
+        self.assertTrue(client._remember_efforts("beta", ("low", "high")))
+        loaded = ModelCatalogStore(*self.plugin._catalog_scope()).load()
+        self.assertEqual(loaded.ids(), ["beta", "gamma"])
+        self.assertEqual(loaded.efforts("beta"), ("low", "high"))
 
     def test_friendly_labels_keep_exact_ids_and_metadata(self):
         with self._direct() as factory:

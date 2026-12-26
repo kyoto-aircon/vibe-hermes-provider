@@ -143,9 +143,11 @@ credential-scoped persistent cache under Hermes' cache directory, so the last
 known-good list survives restarts and performs no network request. Explicit
 **Refresh** fetches the complete chat catalog and atomically replaces that cache:
 new models appear and deleted models are removed. Failed, empty, or malformed
-refreshes retain the last good list. A cold cache can seed from Hermes' own
-same-credential, non-fallback provider cache; static fallback models are only a
-first-run fallback and are never merged into a successful catalog.
+refreshes retain the last good list. Core removes its provider row before an explicit
+Refresh, so core seeding applies to a cold ordinary open, not to Refresh itself. A cold
+cache can seed from Hermes' own same-credential, non-fallback provider cache; static
+fallback models are only a first-run fallback and are never merged into a successful
+catalog.
 
 `fetch_models()` and `discover_models()` share the same snapshot. Only models
 whose `capabilities.completion_chat` is not false are offered (the endpoint also

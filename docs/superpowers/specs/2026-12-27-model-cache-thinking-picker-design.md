@@ -1,7 +1,7 @@
 # Mistral Vibe model cache, thinking, and picker UX
 
-Date: 2026-12-27  
-Status: Approved for implementation; plugin-side scope  
+Date: 2026-12-27
+Status: Approved for implementation; plugin-side scope
 Branch: `draft/model-picker-cache`
 
 ## Intent

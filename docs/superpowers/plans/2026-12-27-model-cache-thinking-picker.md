@@ -40,25 +40,25 @@
 - Produces: `ModelCatalogStore(cache_path, fingerprint)`, `.load()`, `.replace(rows, learned_efforts=None)`, `.remember_efforts(model, levels)`, `.entries()`, `.ids()`, `.invalidate_memory()`.
 - Rows are normalized dictionaries containing `id`, `label`, `note`, `capabilities`, `reasoning_efforts`, and optional source metadata; public readers return copies.
 
-- [ ] **Step 1: Write failing store tests**
+- [x] **Step 1: Write failing store tests**
 
 Test that a store persists rows across instances, returns defensive copies, isolates different fingerprints, rejects malformed cache data, replaces rather than merges rows, and retains the prior snapshot when replacement input is invalid. Test that learned efforts survive reload and unknown models return `None`.
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `py -3.14 -m unittest test_model_catalog.py -v`
 Expected: FAIL because `model_catalog.py` does not exist.
 
-- [ ] **Step 3: Implement `ModelCatalogStore`**
+- [x] **Step 3: Implement `ModelCatalogStore`**
 
 Use a versioned JSON payload with `fingerprint`, `fetched_at`, and `models`. Hash the fingerprint before storing it. Validate row IDs and metadata, filter non-chat rows at the integration boundary, deduplicate while preserving order, and write via a same-directory temporary file plus `Path.replace()`. Keep a lock around memory/disk state. Never raise into picker callers for cache I/O errors.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `py -3.14 -m unittest test_model_catalog.py -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add model_catalog.py test_model_catalog.py
@@ -77,25 +77,25 @@ git commit -m "feat: add persistent Vibe model catalog store"
 - Consumes: `ModelCatalogStore` from Task 1.
 - Produces: module-level `picker_catalog(force_refresh=False)`, profile `picker_catalog` registration, `invalidate_catalog_cache()`, and rich `discover_models()` rows.
 
-- [ ] **Step 1: Write failing integration tests**
+- [x] **Step 1: Write failing integration tests**
 
 Test cold disk hits without constructing a client, restart persistence, one shared live fetch for `fetch_models()` and `discover_models()`, authoritative `picker_catalog(True)` results, add/remove reconciliation, failed-refresh retention, fingerprint isolation, and no fallback IDs merged into successful live results. Test that invalidating memory does not delete disk state.
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `py -3.14 -m unittest test_profile_catalog.py -v`
 Expected: FAIL because `picker_catalog` and persistent behavior are absent.
 
-- [ ] **Step 3: Implement catalog integration**
+- [x] **Step 3: Implement catalog integration**
 
 Resolve the active credential and compute a non-secret fingerprint. Load the store lazily under the active Hermes home. On normal cold reads, seed from core's same-fingerprint, non-fallback `provider_models_cache.json` row when available; otherwise perform the existing live fetch. On `force_refresh=True`, call `VibeClient.model_catalog(refresh=True)` and persist the complete validated chat catalog. Return cached IDs on failure. Make `invalidate_catalog_cache()` clear only process memory. Register the hook as a dataclass field, not a same-named method.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `py -3.14 -m unittest test_profile_catalog.py test_vibe_client.py -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add __init__.py vibe_client.py test_profile_catalog.py test_vibe_client.py
@@ -117,25 +117,25 @@ git commit -m "fix: reconcile Vibe picker refresh through persistent cache"
 - Consumes: catalog entries and learned effort vocabulary from Tasks 1–2.
 - Produces: cache-only `supported_reasoning_efforts(model)` and `setup_reasoning_efforts(model)`; friendly `discover_models()` labels/notes; persisted learned levels after a 400.
 
-- [ ] **Step 1: Write failing behavior tests**
+- [x] **Step 1: Write failing behavior tests**
 
 Test per-model tuples differ, unknown returns `None`, explicit no-reasoning returns `()`, lookups do not construct a client or fetch, learned levels persist across store instances, labels are readable while IDs remain exact, notes include context/capabilities/deprecation, and ordering is deterministic without duplicates.
 
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
 
 Run: `py -3.14 -m unittest test_profile_catalog.py test_vibe_client.py test_model_catalog.py -v`
 Expected: FAIL for missing persisted/catalog-derived behavior.
 
-- [ ] **Step 3: Implement thinking and row metadata**
+- [x] **Step 3: Implement thinking and row metadata**
 
 Normalize only recognized effort levels from catalog fields when Mistral actually publishes them; do not infer levels from model names. Merge learned 400 vocabularies into the scoped store. Keep lookups cache-only. Generate labels from explicit catalog names when present, otherwise a conservative readable form of the exact ID; retain the exact ID separately. Bump the plugin version consistently and document cache/refresh/thinking behavior plus the Desktop Thinking-menu core limitation.
 
-- [ ] **Step 4: Run tests to verify GREEN**
+- [x] **Step 4: Run tests to verify GREEN**
 
 Run: `py -3.14 -m unittest discover -p 'test_*.py' -v`
 Expected: all tests PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add __init__.py vibe_client.py model_catalog.py test_profile_catalog.py test_vibe_client.py test_model_catalog.py README.md plugin.yaml
@@ -147,24 +147,24 @@ git commit -m "feat: cache model-specific thinking and improve picker rows"
 **Files:**
 - Modify only if verification exposes a defect; each fix gets a failing test first.
 
-- [ ] **Step 1: Run the complete suite**
+- [x] **Step 1: Run the complete suite**
 
 Run: `py -3.14 -m unittest discover -p 'test_*.py'`
 Expected: exit 0 and every test passes.
 
-- [ ] **Step 2: Validate the plugin**
+- [x] **Step 2: Validate the plugin**
 
 Run: `hermes plugins validate C:/Users/Spheraz/code/github.com/kyoto-aircon/vibe-hermes-provider`
 Expected: validation passes; report any pre-existing warning separately.
 
-- [ ] **Step 3: Exercise core's real catalog path offline**
+- [x] **Step 3: Exercise core's real catalog path offline**
 
 Using the newest plugin-manager workspace/venv and temporary `HERMES_HOME`, load the source plugin with a fake transport. Call `hermes_cli.models.cached_provider_model_ids('vibe', force_refresh=True)` with live rows A+B, then rows B+C, then a failure. Assert A+B → B+C → B+C and inspect both plugin and core cache rows. Do not use the real credential or real cache.
 
-- [ ] **Step 4: Self-review the complete diff**
+- [x] **Step 4: Self-review the complete diff**
 
 Check every spec requirement, credential isolation, failure retention, hot-path behavior, and unrelated-file preservation. Record findings and fixes in the plan ledger. Do not dispatch a reviewer for this project.
 
-- [ ] **Step 5: Commit verification fixes only**
+- [x] **Step 5: Commit verification fixes only**
 
 If needed, commit each verified fix separately. Otherwise record that no additional commit was needed.

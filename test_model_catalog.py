@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -139,6 +140,37 @@ class ModelCatalogStoreTest(unittest.TestCase):
         store.replace([row("alpha"), row("beta")])
         store.replace([row("alpha"), row("future-model"), row("beta")])
         self.assertEqual(self.store().load().efforts("future-model"), ("low", "high"))
+
+    def test_published_levels_replace_stale_learned_levels_on_refresh(self):
+        store = self.store()
+        store.replace([row("alpha")])
+        self.assertTrue(store.remember_efforts("alpha", ("low",)))
+
+        self.assertTrue(store.replace([row("alpha", reasoning_efforts=["high", "max"])]))
+
+        loaded = self.store().load()
+        self.assertEqual(loaded.efforts("alpha"), ("high", "max"))
+        self.assertEqual(loaded.entries()[0]["reasoning_efforts"], ["high", "max"])
+
+    def test_replace_before_first_read_retains_disk_learned_efforts(self):
+        store = self.store()
+        store.replace([row("alpha")])
+        self.assertTrue(store.remember_efforts("future", ("low", "high")))
+
+        fresh = self.store()
+        self.assertTrue(fresh.replace([row("alpha"), row("future")]))
+
+        self.assertEqual(fresh.efforts("future"), ("low", "high"))
+
+    def test_failed_effort_write_rolls_back_memory_and_rows(self):
+        store = self.store()
+        store.replace([row("alpha", reasoning_efforts=["low"])])
+        with mock.patch.object(store, "_write", return_value=False):
+            self.assertFalse(store.remember_efforts("alpha", ("high", "max")))
+
+        self.assertEqual(store.efforts("alpha"), ("low",))
+        self.assertEqual(store.entries()[0]["reasoning_efforts"], ["low"])
+        self.assertEqual(self.store().load().efforts("alpha"), ("low",))
 
     def test_seeded_source_marker_and_timestamp_survive(self):
         store = self.store()

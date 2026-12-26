@@ -50,7 +50,6 @@ _bin = _load_sibling("vibe_binary")
 _client = _load_sibling("vibe_client")
 _oauth = _load_sibling("vibe_oauth")
 _catalog = _load_sibling("model_catalog")
-_client.set_effort_persistence(lambda model, levels: remember_model_efforts(model, levels))
 
 _AUTH_TOKENS = (
     "sign in", "sign-in", "signin", "log in", "login", "unauthorised", "unauthorized",
@@ -257,7 +256,7 @@ def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | N
             if seeded is not None:
                 ids, age = seeded
                 rows = [{"id": model, "seeded_from_core": True} for model in ids]
-                if store.replace(rows, learned_efforts=_client._effort_vocab):
+                if store.replace(rows):
                     # Preserve core's source timestamp for metadata-light seeded rows.
                     store._fetched_at = time.time() - age
                     store._write()
@@ -267,7 +266,7 @@ def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | N
         except Exception:
             rows = None
         if rows:
-            if store.replace(rows, learned_efforts=_client._effort_vocab):
+            if store.replace(rows):
                 entries = store.entries()
             else:
                 entries = store.load().entries()
@@ -291,13 +290,10 @@ def picker_catalog(force_refresh: bool = False) -> list[str] | None:
 
 
 def supported_model_efforts(model: str | None) -> tuple[str, ...] | None:
-    """Cache-only tri-state lookup; no client construction or network on request paths."""
+    """Credential-scoped, cache-only tri-state lookup; never construct a client."""
     model = str(model or "").strip()
     if not model:
         return None
-    learned = _client.supported_efforts(model)
-    if learned is not None:
-        return learned
     try:
         with _catalog_lock:
             return _get_catalog_store().efforts(model)
@@ -306,8 +302,7 @@ def supported_model_efforts(model: str | None) -> tuple[str, ...] | None:
 
 
 def remember_model_efforts(model: str, levels: tuple[str, ...]) -> bool:
-    """Persist a vendor-learned vocabulary alongside its model's catalog row."""
-    _client._effort_vocab[str(model)] = tuple(levels)
+    """Persist a vendor-learned vocabulary for the active Hermes credential."""
     try:
         with _catalog_lock:
             return _get_catalog_store().remember_efforts(model, levels)
@@ -535,7 +530,9 @@ class VibeProfile(ProviderProfile):
         if _client.vibe_native_key() or not _client.env_key_allowed():
             client_kwargs.pop("api_key", None)
         client = _client.VibeClient(**client_kwargs)
-        client.supported_efforts = supported_model_efforts
+        store = _get_catalog_store()
+        client.supported_efforts = store.efforts
+        client._effort_persistence = store.remember_efforts
         return client
 
     def fetch_models(

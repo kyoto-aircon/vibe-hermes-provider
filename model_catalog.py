@@ -206,27 +206,36 @@ class ModelCatalogStore:
         ids = [row["id"] for row in entries]
         if len(set(ids)) != len(ids):
             return False
-        learned = learned_efforts if isinstance(learned_efforts, dict) else {}
-        for entry in entries:
-            if entry["id"] in learned and "reasoning_efforts" not in entry:
-                efforts = _efforts(learned[entry["id"]])
-                if efforts is not None:
-                    entry["reasoning_efforts"] = list(efforts)
+        learned = dict(learned_efforts) if isinstance(learned_efforts, dict) else {}
         with self._lock:
-            previous = (self._entries, self._fetched_at, self._loaded)
-            self._entries = entries
-            self._fetched_at = time.time()
-            self._loaded = True
+            self._ensure_loaded()
+            previous = (self._entries, self._fetched_at, self._loaded, self._learned_efforts)
+            retained_learned = dict(self._learned_efforts)
             for entry in entries:
-                learned_level = self._learned_efforts.get(entry["id"])
-                if learned_level is not None:
-                    entry["reasoning_efforts"] = list(learned_level)
-                elif entry["id"] in learned and "reasoning_efforts" not in entry:
-                    efforts = _efforts(learned[entry["id"]])
+                model = entry["id"]
+                if "reasoning_efforts" in entry:
+                    # A fresh authoritative catalog supersedes an older learned 400 response.
+                    retained_learned[model] = tuple(entry["reasoning_efforts"])
+                    learned.pop(model, None)
+                elif model in learned:
+                    efforts = _efforts(learned[model])
                     if efforts is not None:
                         entry["reasoning_efforts"] = list(efforts)
+                        retained_learned[model] = efforts
+                        learned.pop(model, None)
+                elif model in retained_learned:
+                    entry["reasoning_efforts"] = list(retained_learned[model])
+            for model, levels in learned.items():
+                model = str(model or "").strip()
+                efforts = _efforts(levels)
+                if model and efforts is not None:
+                    retained_learned[model] = efforts
+            self._entries = entries
+            self._learned_efforts = retained_learned
+            self._fetched_at = time.time()
+            self._loaded = True
             if not self._write():
-                self._entries, self._fetched_at, self._loaded = previous
+                self._entries, self._fetched_at, self._loaded, self._learned_efforts = previous
                 return False
             return True
 
@@ -240,11 +249,17 @@ class ModelCatalogStore:
             return False
         with self._lock:
             self._ensure_loaded()
+            previous_entries = copy.deepcopy(self._entries)
+            previous_learned = dict(self._learned_efforts)
             self._learned_efforts[model] = efforts
             for entry in self._entries:
                 if entry["id"] == model:
                     entry["reasoning_efforts"] = list(efforts)
-            return self._write()
+            if self._write():
+                return True
+            self._entries = previous_entries
+            self._learned_efforts = previous_learned
+            return False
 
     def invalidate_memory(self) -> None:
         """Forget process state only; the next read can restore the disk snapshot."""

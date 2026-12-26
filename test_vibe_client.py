@@ -191,15 +191,15 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(thinking, "17*23 is 391")
         self.assertTrue(all(isinstance(c.choices[0].delta.content, (str, type(None))) for c in chunks if c.choices))
 
-    def test_a_400_persists_levels_through_the_installed_callback(self):
+    def test_a_400_persists_levels_through_the_client_callback(self):
         learned = []
-        previous = vibe_client.set_effort_persistence(lambda model, levels: learned.append((model, levels)))
-        self.addCleanup(vibe_client.set_effort_persistence, previous)
+        client = self._client()
+        client._effort_persistence = lambda model, levels: learned.append((model, levels)) or True
         self.stub.status = 400
         self.stub.body = json.dumps({"message": "reasoning_effort max is not supported for this model, "
                                                 "supported values: ['low', 'high']"}).encode()
         with self.assertRaises(vibe_client.VibeAPIError):
-            self._client().chat.completions.create(model="alpha", messages=[], reasoning_effort="max")
+            client.chat.completions.create(model="alpha", messages=[], reasoning_effort="max")
         self.assertEqual(learned, [("alpha", ("low", "high"))])
 
     def test_reasoning_replay_is_sent_as_thinking_chunks(self):
@@ -321,7 +321,7 @@ class VibeClientTest(unittest.TestCase):
         with mock.patch.dict(vibe_client._effort_vocab, {}, clear=True):
             with self.assertRaises(vibe_client.VibeAPIError):
                 client.chat.completions.create(model="zai-glm-5-3", messages=[], reasoning_effort="medium")
-            self.assertEqual(vibe_client.supported_efforts("zai-glm-5-3"), ("low", "high", "max"))
+            self.assertEqual(client.supported_efforts("zai-glm-5-3"), ("low", "high", "max"))
             self.assertEqual(self.stub.requests[-1]["body"]["reasoning_effort"], "low")
             self.stub.status = 200
             self.stub.body = json.dumps(
