@@ -7,10 +7,14 @@ Runs against stub host modules, so it needs no Hermes install.
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import sys
+import tempfile
+import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -105,10 +109,38 @@ class CatalogSeamTest(unittest.TestCase):
         self.plugin._models_cache = []
         self.plugin._models_cached_at = 0.0
         self.plugin._notes_cache = {}
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = pathlib.Path(self.temp.name)
+        self.cache_path = self.home / "cache" / "vibe" / "models-test.json"
+        for name, value in (
+            ("_catalog_scope", (self.cache_path, "credential-a")),
+            ("_core_credential_fingerprint", "core-fp"),
+            ("_hermes_home_dir", self.home),
+        ):
+            patcher = mock.patch.object(self.plugin, name, return_value=value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("_active_catalog_store", "_active_catalog_scope"):
+            if hasattr(self.plugin, name):
+                setattr(self.plugin, name, None)
+
+    def _rows(self, ids=("alpha", "beta")):
+        rows = []
+        for model_id in ids:
+            row = {"id": model_id, "capabilities": {"completion_chat": True}}
+            if model_id == "alpha":
+                row.update(
+                    max_context_length=1_000_000,
+                    capabilities={"completion_chat": True, "vision": True, "reasoning": True},
+                )
+            rows.append(row)
+        return rows
 
     def _direct(self, ids=("alpha", "beta")):
         client = mock.Mock()
         client.list_models.return_value = list(ids)
+        client.model_catalog.return_value = self._rows(ids)
         client.model_notes.return_value = {"alpha": "1M ctx · vision · reasoning"}
         return mock.patch.object(self.plugin._client, "VibeClient", return_value=client)
 
@@ -123,13 +155,98 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], ["alpha", "beta"])
         self.assertEqual(factory.call_count, 1)
 
-    def test_cache_expires_so_a_new_model_is_seen(self):
+    def test_explicit_refresh_sees_new_models_and_removes_deleted_ones(self):
         with self._direct() as factory:
-            self.profile.fetch_models()
-            self.plugin._models_cached_at -= self.plugin._MODELS_TTL_SECONDS + 1
-            factory.return_value.list_models.return_value = ["alpha", "beta", "gamma"]
-            self.assertEqual(self.profile.fetch_models(), ["alpha", "beta", "gamma"])
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha", "beta"])
+            factory.return_value.model_catalog.return_value = self._rows(("beta", "gamma"))
+            self.assertEqual(self.profile.picker_catalog(True), ["beta", "gamma"])
         self.assertEqual(factory.call_count, 2)
+        from model_catalog import ModelCatalogStore
+        self.assertEqual(ModelCatalogStore(*self.plugin._catalog_scope()).load().ids(), ["beta", "gamma"])
+
+    def test_normal_open_uses_disk_without_constructing_a_client(self):
+        from model_catalog import ModelCatalogStore
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(self._rows(("cached-a", "cached-b")))
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["cached-a", "cached-b"])
+            self.assertEqual(self.profile.fetch_models(), ["cached-a", "cached-b"])
+        factory.assert_not_called()
+
+    def test_failed_or_empty_refresh_retains_the_last_good_catalog(self):
+        with self._direct() as factory:
+            self.profile.picker_catalog(False)
+            for result in ([], [{"note": "missing id"}], RuntimeError("offline")):
+                with self.subTest(result=result):
+                    if isinstance(result, Exception):
+                        factory.return_value.model_catalog.side_effect = result
+                    else:
+                        factory.return_value.model_catalog.side_effect = None
+                        factory.return_value.model_catalog.return_value = result
+                    self.profile.invalidate_catalog_cache()
+                    self.assertEqual(self.profile.picker_catalog(True), ["alpha", "beta"])
+
+    def test_no_fallback_ids_are_merged_into_a_successful_live_result(self):
+        with self._direct(("new-model",)):
+            self.assertEqual(self.profile.picker_catalog(True), ["new-model"])
+        for model_id in self.profile.fallback_models:
+            self.assertNotIn(model_id, self.profile.picker_catalog(False))
+
+    def test_invalidate_clears_memory_but_not_disk(self):
+        with self._direct():
+            self.profile.picker_catalog(False)
+        self.profile.invalidate_catalog_cache()
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha", "beta"])
+        factory.assert_not_called()
+
+    def test_core_disk_row_seeds_a_cold_plugin_cache_without_network(self):
+        now = time.time()
+        (self.home / "provider_models_cache.json").write_text(json.dumps({
+            "vibe": {"fp": "core-fp", "at": now, "models": ["alpha", "beta:fast"]},
+        }), encoding="utf-8")
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha"])
+        factory.assert_not_called()
+        self.assertFalse(any("beta" in model for model in self.profile.picker_catalog(False)))
+
+    def test_foreign_or_fallback_core_rows_are_not_seeded(self):
+        for entry in (
+            {"fp": "other", "at": time.time(), "models": ["wrong"]},
+            {"fp": "core-fp", "at": time.time(), "models": ["wrong"], "fallback": True},
+        ):
+            with self.subTest(entry=entry):
+                (self.home / "provider_models_cache.json").write_text(json.dumps({"vibe": entry}), encoding="utf-8")
+                self.profile.invalidate_catalog_cache()
+                with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+                    self.assertIsNone(self.plugin.read_core_disk_models())
+                factory.assert_not_called()
+
+    def test_concurrent_cold_reads_share_one_live_fetch(self):
+        import threading
+        fetch_started = threading.Event()
+        release_fetch = threading.Event()
+        with self._direct() as factory:
+            def slow_catalog(**kwargs):
+                fetch_started.set()
+                self.assertTrue(release_fetch.wait(timeout=5))
+                return self._rows()
+            factory.return_value.model_catalog.side_effect = slow_catalog
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = [pool.submit(self.profile.picker_catalog, False) for _ in range(4)]
+                self.assertTrue(fetch_started.wait(timeout=5))
+                release_fetch.set()
+                self.assertEqual([future.result(timeout=10) for future in results], [["alpha", "beta"]] * 4)
+        self.assertEqual(factory.call_count, 1)
+
+    def test_core_refresh_sequence_is_live_add_remove_then_failure_retention(self):
+        with self._direct() as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha", "beta"])
+            self.profile.invalidate_catalog_cache()
+            factory.return_value.model_catalog.return_value = self._rows(("beta", "gamma"))
+            self.assertEqual(self.profile.picker_catalog(True), ["beta", "gamma"])
+            self.profile.invalidate_catalog_cache()
+            factory.return_value.model_catalog.return_value = []
+            self.assertEqual(self.profile.picker_catalog(True), ["beta", "gamma"])
 
     def test_a_failing_client_degrades_to_no_rows_not_an_exception(self):
         with mock.patch.object(self.plugin._client, "VibeClient", side_effect=RuntimeError("no key")):

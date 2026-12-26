@@ -48,6 +48,17 @@ def _normalize_row(raw: Any) -> dict[str, Any] | None:
         capabilities = {}
     label = raw.get("label")
     note = raw.get("note")
+    if not isinstance(note, str) or not note.strip():
+        parts = []
+        if isinstance(context := raw.get("max_context_length"), int) and not isinstance(context, bool) and context > 0:
+            parts.append(f"{context // 1000}k ctx" if context < 1_000_000 else f"{context // 1_000_000}M ctx")
+        if capabilities.get("vision"):
+            parts.append("vision")
+        if capabilities.get("reasoning"):
+            parts.append("reasoning")
+        if raw.get("deprecation"):
+            parts.append("deprecated")
+        note = " · ".join(parts)
     normalized = {
         "id": model_id,
         "label": label.strip() if isinstance(label, str) and label.strip() else model_id,
@@ -113,6 +124,7 @@ class ModelCatalogStore:
 
     def entries(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._ensure_loaded()
             return copy.deepcopy(self._entries)
 
     def ids(self) -> list[str]:
@@ -205,4 +217,4 @@ class ModelCatalogStore:
         with self._lock:
             self._entries = []
             self._fetched_at = 0.0
-            self._loaded = False
+            self._loaded = True

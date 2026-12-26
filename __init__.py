@@ -17,6 +17,9 @@ wants the CLI to be the agent.
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
+import os
 import sys
 import threading
 import time
@@ -46,6 +49,7 @@ def _load_sibling(name: str):
 _bin = _load_sibling("vibe_binary")
 _client = _load_sibling("vibe_client")
 _oauth = _load_sibling("vibe_oauth")
+_catalog = _load_sibling("model_catalog")
 
 _AUTH_TOKENS = (
     "sign in", "sign-in", "signin", "log in", "login", "unauthorised", "unauthorized",
@@ -53,9 +57,13 @@ _AUTH_TOKENS = (
 )
 
 _MODELS_TTL_SECONDS = 60.0
+_CORE_CACHE_TTL_SECONDS = 3600.0
 _models_cache: list[str] = []
 _models_cached_at = 0.0
 _notes_cache: dict[str, str] = {}
+_active_catalog_store: Any = None
+_active_catalog_scope: tuple[Path, str] | None = None
+_catalog_lock = threading.RLock()
 
 
 def _settings() -> dict[str, Any]:
@@ -165,6 +173,158 @@ def _live_model_ids() -> list[str] | None:
     if ids:
         _models_cache, _models_cached_at, _notes_cache = ids, time.monotonic(), notes
     return ids or None
+
+
+def _hermes_home_dir() -> Path:
+    """Resolve the active profile's home exactly as core does."""
+    if home := os.environ.get("HERMES_HOME", "").strip():
+        return Path(home).expanduser()
+    if sys.platform == "win32" and (local := os.environ.get("LOCALAPPDATA", "").strip()):
+        return Path(local) / "hermes"
+    return Path.home() / ".hermes"
+
+
+def _catalog_scope() -> tuple[Path, str]:
+    """A credential-specific cache path; the secret itself never reaches disk."""
+    credential = _credential_source()[1]
+    identity = f"{_hermes_home_dir()}|{credential}"
+    digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=12).hexdigest()
+    return _hermes_home_dir() / "cache" / "vibe" / f"models-{digest}.json", identity
+
+
+def _get_catalog_store() -> Any:
+    global _active_catalog_store, _active_catalog_scope
+    scope = _catalog_scope()
+    with _catalog_lock:
+        if _active_catalog_store is None or _active_catalog_scope != scope:
+            _active_catalog_store = _catalog.ModelCatalogStore(*scope)
+            _active_catalog_scope = scope
+            _active_catalog_store.load()
+        return _active_catalog_store
+
+
+def _core_credential_fingerprint() -> str:
+    try:
+        from hermes_cli.models import _credential_fingerprint
+        return str(_credential_fingerprint("vibe") or "")
+    except Exception:
+        return ""
+
+
+def read_core_disk_models() -> tuple[list[str], float] | None:
+    """Read a fresh, same-credential, non-fallback core picker row; never raise."""
+    try:
+        path = _hermes_home_dir() / "provider_models_cache.json"
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        entry = payload.get("vibe")
+        if not isinstance(entry, dict) or entry.get("fallback"):
+            return None
+        models, at = entry.get("models"), entry.get("at")
+        if not isinstance(models, list) or not models or not isinstance(at, (int, float)) or isinstance(at, bool):
+            return None
+        fingerprint = _core_credential_fingerprint()
+        if not fingerprint or entry.get("fp") != fingerprint:
+            return None
+        age = max(0.0, time.time() - float(at))
+        if age >= _CORE_CACHE_TTL_SECONDS:
+            return None
+        ids = []
+        for value in models:
+            model = str(value or "").strip()
+            if not model or model.lower().endswith((":free", ":fast", ":online")):
+                continue
+            if model not in ids:
+                ids.append(model)
+        return (ids, age) if ids else None
+    except Exception:
+        return None
+
+
+def _chat_rows(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, (list, tuple)):
+        return []
+    result = []
+    seen = set()
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        model = str(raw.get("id") or "").strip()
+        capabilities = raw.get("capabilities")
+        if not model or model in seen:
+            continue
+        if isinstance(capabilities, dict) and capabilities.get("completion_chat") is False:
+            continue
+        result.append(raw)
+        seen.add(model)
+    return result
+
+
+def _live_catalog_rows(*, refresh: bool = False) -> list[dict[str, Any]] | None:
+    if _mode() == "acp":
+        ids = VibeACPClient().list_models()
+        return [{"id": model, "capabilities": {"completion_chat": True}} for model in ids]
+    client = _client.VibeClient()
+    rows = client.model_catalog(refresh=refresh)
+    return _chat_rows(rows) or None
+
+
+def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | None:
+    """One shared snapshot for IDs, notes, and known reasoning metadata."""
+    global _models_cache, _models_cached_at, _notes_cache
+    with _catalog_lock:
+        store = _get_catalog_store()
+        if not force_refresh:
+            entries = store.entries()
+            if entries:
+                return entries
+            seeded = read_core_disk_models()
+            if seeded is not None:
+                ids, age = seeded
+                rows = [{"id": model, "seeded_from_core": True} for model in ids]
+                if store.replace(rows, learned_efforts=_client._effort_vocab):
+                    # Preserve core's source timestamp for metadata-light seeded rows.
+                    store._fetched_at = time.time() - age
+                    store._write()
+                    return store.entries()
+        try:
+            rows = _live_catalog_rows(refresh=force_refresh)
+        except Exception:
+            rows = None
+        if rows:
+            if store.replace(rows, learned_efforts=_client._effort_vocab):
+                entries = store.entries()
+            else:
+                entries = store.load().entries()
+        else:
+            entries = store.load().entries()
+        if entries:
+            _models_cache = [entry["id"] for entry in entries]
+            _models_cached_at = time.monotonic()
+            _notes_cache = {entry["id"]: entry.get("note", "") for entry in entries}
+            return entries
+        return None
+
+
+def picker_catalog(force_refresh: bool = False) -> list[str] | None:
+    """Authoritative picker IDs: cache-first normally, reconcile only on Refresh."""
+    try:
+        entries = _catalog_entries(force_refresh=bool(force_refresh))
+        return [entry["id"] for entry in entries] if entries else None
+    except Exception:
+        return None
+
+
+def invalidate_catalog_cache() -> None:
+    """Core Refresh clears process state first; persistent good data must survive it."""
+    global _active_catalog_store, _active_catalog_scope, _models_cache, _models_cached_at, _notes_cache
+    with _catalog_lock:
+        if _active_catalog_store is not None:
+            _active_catalog_store.invalidate_memory()
+        _active_catalog_store = None
+        _active_catalog_scope = None
+        _models_cache = []
+        _models_cached_at = 0.0
+        _notes_cache = {}
 
 
 def _console_login(open_browser: bool = True) -> bool:
@@ -383,14 +543,20 @@ class VibeProfile(ProviderProfile):
         timeout: float = 8.0,
     ) -> list[str] | None:
         """The model list ``/model`` and the Desktop picker read for this provider."""
-        return _live_model_ids()
+        return picker_catalog(False)
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
         """The account's own picker. No prompt is sent."""
-        ids = _live_model_ids()
-        if not ids:
+        entries = _catalog_entries()
+        if not entries:
             return None
-        return [{"id": model_id, "label": model_id, "note": _notes_cache.get(model_id, "")} for model_id in ids]
+        return [
+            {"id": entry["id"], "label": entry.get("label") or entry["id"], "note": entry.get("note", "")}
+            for entry in entries
+        ]
+
+    def invalidate_catalog_cache(self) -> None:
+        invalidate_catalog_cache()
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
         """Levels Mistral accepts for *model*, once a 400 has told us; None while unknown."""
@@ -423,6 +589,8 @@ register_provider(
         account_status=_account_status,
         start_pkce_login=_start_pkce_login,
         disconnect_account=_disconnect_account,
+        # Authoritative live/catalog results; never merge static fallbacks back in.
+        picker_catalog=picker_catalog,
         # Reasoning levels per model, learned from Mistral's own 400 and clamped in the client.
         setup_reasoning_efforts=_client.supported_efforts,
         # Shown in the picker when the live list cannot be fetched; tool-calling chat models only.
