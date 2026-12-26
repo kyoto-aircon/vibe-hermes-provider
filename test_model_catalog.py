@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -111,8 +113,105 @@ class ModelCatalogStoreTest(unittest.TestCase):
 
         store.invalidate_memory()
 
-        self.assertEqual(store.ids(), [])
+        self.assertEqual(store.ids(), ["alpha"])
         self.assertEqual(store.load().ids(), ["alpha"])
+
+    def test_stale_store_learning_preserves_a_newer_refresh(self):
+        stale = self.store()
+        stale.replace([row("old-a"), row("old-b")])
+        refreshed = self.store()
+        refreshed.replace([row("new-a")])
+
+        self.assertTrue(stale.remember_efforts("new-a", ("low", "high")))
+
+        loaded = self.store().load()
+        self.assertEqual(loaded.ids(), ["new-a"])
+        self.assertEqual(loaded.efforts("new-a"), ("low", "high"))
+        self.assertEqual(refreshed.ids(), ["new-a"])
+
+    def test_stale_store_refresh_preserves_a_newer_learned_level(self):
+        stale = self.store()
+        stale.replace([row("alpha")])
+        writer = self.store()
+        writer.remember_efforts("alpha", ("low", "high"))
+
+        self.assertTrue(stale.replace([row("alpha"), row("beta")]))
+
+        loaded = self.store().load()
+        self.assertEqual(loaded.ids(), ["alpha", "beta"])
+        self.assertEqual(loaded.efforts("alpha"), ("low", "high"))
+
+    def test_cross_process_learning_does_not_restore_stale_rows(self):
+        self.store().replace([row("old-a"), row("old-b")])
+        ready = self.path.with_suffix(".ready")
+        proceed = self.path.with_suffix(".proceed")
+        program = (
+            "import pathlib, sys, time; sys.path.insert(0, sys.argv[1]); "
+            "from model_catalog import ModelCatalogStore; "
+            "store = ModelCatalogStore(sys.argv[2], 'credential-a').load(); "
+            "assert store.ids() == ['old-a', 'old-b']; "
+            "pathlib.Path(sys.argv[3]).write_text('ready'); "
+            "deadline = time.time() + 15; "
+            "exec('while not pathlib.Path(sys.argv[4]).exists():\\n"
+            "    assert time.time() < deadline\\n"
+            "    time.sleep(0.01)'); "
+            "assert store.remember_efforts('new-a', ('low', 'high'))"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", program, str(HERE), str(self.path), str(ready), str(proceed)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists():
+                self.assertIsNone(child.poll(), child.communicate())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.store().replace([row("new-a")])
+            proceed.write_text("go", encoding="utf-8")
+            stdout, stderr = child.communicate(timeout=20)
+            self.assertEqual(child.returncode, 0, (stdout, stderr))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+
+        self.assertEqual(self.store().load().ids(), ["new-a"])
+
+    def test_concurrent_stale_writers_merge_without_losing_rows(self):
+        import threading
+        first = self.store()
+        second = self.store()
+        first.replace([row("old")])
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def refresh():
+            try:
+                barrier.wait(timeout=5)
+                if not first.replace([row("new-a"), row("new-b")]):
+                    errors.append("refresh failed")
+            except Exception as exc:
+                errors.append(exc)
+
+        def learn():
+            try:
+                barrier.wait(timeout=5)
+                if not second.remember_efforts("new-a", ("high",)):
+                    errors.append("learning failed")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=refresh), threading.Thread(target=learn)]
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=5)
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(errors)
+        loaded = self.store().load()
+        self.assertEqual(loaded.ids(), ["new-a", "new-b"])
+        self.assertEqual(loaded.efforts("new-a"), ("high",))
 
     def test_raw_credential_is_not_written_to_disk(self):
         secret = "super-secret-credential"

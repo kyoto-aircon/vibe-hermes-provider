@@ -565,6 +565,88 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertEqual(loaded.ids(), ["beta", "gamma"])
         self.assertEqual(loaded.efforts("beta"), ("low", "high"))
 
+    def test_client_survives_core_invalidation_and_refresh(self):
+        from model_catalog import ModelCatalogStore
+        cached = self._rows(("alpha", "beta"))
+        cached[0]["reasoning_efforts"] = ["low", "high"]
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(cached)
+        client = self.profile.create_client(api_key="test")
+        self.plugin.invalidate_catalog_cache()
+        refreshed = self._rows(("beta", "gamma"))
+        refreshed[0]["reasoning_efforts"] = ["low", "high"]
+        with self._direct(("beta", "gamma")) as factory:
+            factory.return_value.model_catalog.return_value = refreshed
+            self.assertEqual(self.profile.picker_catalog(True), ["beta", "gamma"])
+
+        payload = client._payload(model="beta", messages=[], tools=None, tool_choice=None,
+                                  stream=False, temperature=None, reasoning_effort="xhigh", extra={})
+        self.assertEqual(payload["reasoning_effort"], "high")
+        self.assertTrue(client._remember_efforts("beta", ("low", "high")))
+        loaded = ModelCatalogStore(*self.plugin._catalog_scope()).load()
+        self.assertEqual(loaded.ids(), ["beta", "gamma"])
+        self.assertEqual(loaded.efforts("beta"), ("low", "high"))
+
+    def test_client_and_effort_lookup_do_not_wait_for_catalog_fetch(self):
+        import threading
+        from concurrent.futures import wait
+        from model_catalog import ModelCatalogStore
+        cached = self._rows(("alpha",))
+        cached[0]["reasoning_efforts"] = ["low"]
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(cached)
+        fetch_started = threading.Event()
+        release_fetch = threading.Event()
+        with self._direct() as factory:
+            def slow_catalog(**kwargs):
+                fetch_started.set()
+                if not release_fetch.wait(timeout=10):
+                    raise RuntimeError("test fetch was not released")
+                return self._rows(("beta",))
+            factory.return_value.model_catalog.side_effect = slow_catalog
+            pool = ThreadPoolExecutor(max_workers=3)
+            try:
+                refreshing = pool.submit(self.profile.picker_catalog, True)
+                self.assertTrue(fetch_started.wait(timeout=5))
+                creating = pool.submit(self.profile.create_client, api_key="test")
+                looking_up = pool.submit(self.profile.supported_reasoning_efforts, "alpha")
+                try:
+                    done, pending = wait((creating, looking_up), timeout=1)
+                    self.assertEqual(done, {creating, looking_up}, "request path waited for catalog network I/O")
+                    self.assertEqual(pending, set())
+                    self.assertEqual(looking_up.result(), ("low",))
+                finally:
+                    release_fetch.set()
+                self.assertEqual(refreshing.result(timeout=10), ["beta"])
+                creating.result(timeout=5)
+            finally:
+                release_fetch.set()
+                pool.shutdown(wait=True)
+
+    def test_oidc_scope_uses_stable_issuer_and_subject_across_token_rotation(self):
+        import base64
+        def token(subject="user-1", issued=1):
+            payload = base64.urlsafe_b64encode(json.dumps({
+                "iss": "https://auth.mistral.ai", "sub": subject, "iat": issued,
+            }).encode()).rstrip(b"=").decode("ascii")
+            return f"e30.{payload}.signature"
+        first = token(issued=1)
+        rotated = token(issued=2)
+        with mock.patch.object(self.plugin, "_credential_source",
+                               side_effect=[("Vibe OIDC sign-in (ID token)", first),
+                                            ("Vibe OIDC sign-in (ID token)", rotated),
+                                            ("Vibe OIDC sign-in (ID token)", token(subject="user-2")),
+                                            ("Vibe OIDC sign-in (ID token)", "opaque-one"),
+                                            ("Vibe OIDC sign-in (ID token)", "opaque-two")]):
+            first_scope = self.plugin._catalog_scope()
+            rotated_scope = self.plugin._catalog_scope()
+            other_subject_scope = self.plugin._catalog_scope()
+            opaque_one_scope = self.plugin._catalog_scope()
+            opaque_two_scope = self.plugin._catalog_scope()
+        self.assertEqual(first_scope, rotated_scope)
+        self.assertNotEqual(first_scope, other_subject_scope)
+        self.assertNotEqual(opaque_one_scope, opaque_two_scope)
+        self.assertNotIn(first, str(first_scope[0]))
+        self.assertNotIn(rotated, str(rotated_scope[0]))
+
     def test_friendly_labels_keep_exact_ids_and_metadata(self):
         with self._direct() as factory:
             rows = self._rows(("mistral-large-latest", "old-model"))

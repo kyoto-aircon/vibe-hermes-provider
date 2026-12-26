@@ -295,6 +295,20 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(rows[0]["reasoning_efforts"], ["low", "high"])
         self.assertEqual(rows[1]["reasoning_efforts"], [])
 
+    def test_empty_supported_levels_omit_reasoning_effort(self):
+        client = self._client()
+        client.supported_efforts = lambda model: ()
+        payload = client._payload(model="plain", messages=[], tools=None, tool_choice=None,
+                                  stream=False, temperature=None, reasoning_effort="high", extra={})
+        self.assertNotIn("reasoning_effort", payload)
+
+    def test_unknown_supported_levels_keep_reasoning_effort_pass_through(self):
+        client = self._client()
+        client.supported_efforts = lambda model: None
+        payload = client._payload(model="unknown", messages=[], tools=None, tool_choice=None,
+                                  stream=False, temperature=None, reasoning_effort="high", extra={})
+        self.assertEqual(payload["reasoning_effort"], "high")
+
     def test_supported_efforts_are_parsed_from_both_mistral_messages(self):
         enum_shape = (
             "reasoning_effort none is not supported for this model, supported values: "
