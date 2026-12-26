@@ -622,6 +622,26 @@ class CatalogSeamTest(unittest.TestCase):
                 release_fetch.set()
                 pool.shutdown(wait=True)
 
+    def test_credential_switch_during_refresh_commit_cannot_cross_cache_boundaries(self):
+        from model_catalog import ModelCatalogStore
+        account_a = self.plugin._catalog_scope()
+        account_b = (self.home / "cache" / "vibe" / "other.json", "credential-b")
+        real_scope = self.plugin._catalog_scope
+        checks = 0
+        def switch_after_commit_check():
+            nonlocal checks
+            checks += 1
+            scope = real_scope()
+            if checks == 4:
+                scope_patcher.stop()
+                mock.patch.object(self.plugin, "_catalog_scope", return_value=account_b).start()
+            return scope
+        scope_patcher = mock.patch.object(self.plugin, "_catalog_scope", side_effect=switch_after_commit_check)
+        with scope_patcher, self._direct(("private-a",)):
+            self.assertEqual(self.profile.picker_catalog(True), ["private-a"])
+        self.assertEqual(ModelCatalogStore(*account_a).load().ids(), ["private-a"])
+        self.assertFalse(ModelCatalogStore(*account_b).load().ids())
+
     def test_oidc_scope_uses_stable_issuer_and_subject_across_token_rotation(self):
         import base64
         def token(subject="user-1", issued=1):
@@ -648,6 +668,16 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertNotEqual(opaque_one_scope, opaque_two_scope)
         self.assertNotIn(first, str(first_scope[0]))
         self.assertNotIn(rotated, str(rotated_scope[0]))
+        self.assertNotIn("user-1", str(first_scope[0]))
+        self.assertNotIn("user-1", first_scope[1])
+        self.assertNotIn("https://auth.mistral.ai", first_scope[1])
+        from model_catalog import ModelCatalogStore
+        store = ModelCatalogStore(*first_scope)
+        self.assertTrue(store.replace(self._rows(("alpha",))))
+        payload = first_scope[0].read_text(encoding="utf-8")
+        self.assertNotIn(first, payload)
+        self.assertNotIn("user-1", payload)
+        self.assertNotIn("https://auth.mistral.ai", payload)
 
     def test_friendly_labels_keep_exact_ids_and_metadata(self):
         with self._direct() as factory:

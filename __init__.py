@@ -17,6 +17,7 @@ wants the CLI to be the agent.
 from __future__ import annotations
 
 import importlib.util
+import base64
 import hashlib
 import json
 import os
@@ -156,18 +157,33 @@ def _hermes_home_dir() -> Path:
     return Path.home() / ".hermes"
 
 
+def _catalog_credential_identity(source: str, credential: str) -> str:
+    """Stable account identity where OIDC claims provide one; never store the claims."""
+    if source == "Vibe OIDC sign-in (ID token)":
+        try:
+            encoded = credential.split(".")[1]
+            payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+            issuer, subject = payload.get("iss"), payload.get("sub")
+            if isinstance(issuer, str) and issuer.strip() and isinstance(subject, str) and subject.strip():
+                return f"oidc\0{issuer.strip()}\0{subject.strip()}"
+        except (ValueError, TypeError, IndexError, json.JSONDecodeError):
+            pass
+    return f"{source}\0{credential}"
+
+
 def _catalog_scope() -> tuple[Path, str]:
     """A credential-specific cache path; the secret itself never reaches disk."""
-    credential = _credential_source()[1]
-    identity = f"{_hermes_home_dir()}|{credential}"
-    digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=12).hexdigest()
-    return _hermes_home_dir() / "cache" / "vibe" / f"models-{digest}.json", identity
+    source, credential = _credential_source()
+    identity = _catalog_credential_identity(source, credential)
+    scoped_identity = f"{_hermes_home_dir()}|{identity}"
+    digest = hashlib.blake2b(scoped_identity.encode("utf-8"), digest_size=12).hexdigest()
+    return _hermes_home_dir() / "cache" / "vibe" / f"models-{digest}.json", digest
 
 
 def _get_catalog_store() -> Any:
     global _active_catalog_store, _active_catalog_scope
-    scope = _catalog_scope()
     with _catalog_lock:
+        scope = _catalog_scope()
         if _active_catalog_store is None or _active_catalog_scope != scope:
             _active_catalog_store = _catalog.ModelCatalogStore(*scope)
             _active_catalog_scope = scope
@@ -255,8 +271,9 @@ def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | N
     scope = _catalog_scope()
     with _catalog_fetch_lock(scope):
         with _catalog_lock:
+            scope = _catalog_scope()
             store = _get_catalog_store()
-            if store is not None and _active_catalog_scope != scope:
+            if _active_catalog_scope != scope:
                 return None
             if not force_refresh:
                 entries = store.entries()
@@ -273,9 +290,9 @@ def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | N
         except Exception:
             rows = None
         with _catalog_lock:
-            if _catalog_scope() != scope:
-                return None
-            store = _get_catalog_store()
+            if _active_catalog_scope != scope or _catalog_scope() != scope:
+                return _catalog.ModelCatalogStore(*scope).load().entries() or None
+            store = _active_catalog_store
             if rows:
                 if store.replace(rows):
                     entries = store.entries()

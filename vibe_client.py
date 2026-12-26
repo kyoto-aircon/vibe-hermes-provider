@@ -481,7 +481,7 @@ class VibeClient:
             payload["tool_choice"] = tool_choice
         if temperature is not None:
             payload["temperature"] = temperature
-        if reasoning_effort:
+        if reasoning_effort and supported != ():
             payload["reasoning_effort"] = clamp_effort(reasoning_effort, supported)
         for key in ("max_tokens", "top_p", "stop", "random_seed", "response_format", "presence_penalty", "frequency_penalty"):
             if extra.get(key) is not None:
