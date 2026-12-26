@@ -373,6 +373,99 @@ class CatalogSeamTest(unittest.TestCase):
             self.assertEqual(self.profile.supported_reasoning_efforts("m"), ("low", "high"))
             self.assertEqual(self.profile.setup_reasoning_efforts("m"), ("low", "high"))
 
+    def test_cached_reasoning_levels_are_per_model_and_never_fetch(self):
+        from model_catalog import ModelCatalogStore
+        rows = self._rows(("alpha", "beta", "plain"))
+        rows[0]["reasoning_efforts"] = ["low", "high"]
+        rows[1]["reasoning_efforts"] = ["high", "max"]
+        rows[2]["reasoning_efforts"] = []
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(rows)
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("low", "high"))
+            self.assertEqual(self.profile.setup_reasoning_efforts("beta"), ("high", "max"))
+            self.assertEqual(self.profile.supported_reasoning_efforts("plain"), ())
+            self.assertIsNone(self.profile.supported_reasoning_efforts("unknown"))
+        factory.assert_not_called()
+
+    def test_core_seeded_rows_enrich_on_explicit_refresh(self):
+        (self.home / "provider_models_cache.json").write_text(json.dumps({
+            "vibe": {"fp": "core-fp", "at": time.time() - 60, "models": ["alpha"]},
+        }), encoding="utf-8")
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha"])
+        factory.assert_not_called()
+        with self._direct(("alpha", "beta")):
+            self.assertEqual(self.profile.picker_catalog(True), ["alpha", "beta"])
+        self.assertNotIn("seeded_from_core", self.plugin._get_catalog_store().entries()[0])
+
+    def test_mixed_valid_and_invalid_rows_do_not_replace_a_good_cache(self):
+        with self._direct() as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha", "beta"])
+            factory.return_value.model_catalog.return_value = self._rows(("gamma",)) + [{"note": "missing id"}]
+            self.assertEqual(self.profile.picker_catalog(True), ["alpha", "beta"])
+
+    def test_credential_switch_cannot_read_the_previous_accounts_cache(self):
+        from model_catalog import ModelCatalogStore
+        ModelCatalogStore(*self.plugin._catalog_scope()).replace(self._rows(("private-a",)))
+        other_path = self.home / "cache" / "vibe" / "other.json"
+        with mock.patch.object(self.plugin, "_catalog_scope", return_value=(other_path, "credential-b")):
+            self.plugin.invalidate_catalog_cache()
+            with self._direct(("account-b",)):
+                self.assertEqual(self.profile.picker_catalog(False), ["account-b"])
+        self.plugin.invalidate_catalog_cache()
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.picker_catalog(False), ["private-a"])
+        factory.assert_not_called()
+
+    def test_learned_levels_survive_restart_and_are_used_by_requests(self):
+        with self._direct() as factory:
+            self.profile.picker_catalog(False)
+            self.plugin.remember_model_efforts("alpha", ("low", "high", "max"))
+        self.profile.invalidate_catalog_cache()
+        self.plugin._client._effort_vocab.clear()
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("low", "high", "max"))
+        factory.assert_not_called()
+        client = self.profile.create_client(api_key="test")
+        payload = client._payload(model="alpha", messages=[], tools=None, tool_choice=None,
+                                  stream=False, temperature=None, reasoning_effort="xhigh", extra={})
+        self.assertEqual(payload["reasoning_effort"], "high")
+
+    def test_efforts_learned_before_the_first_picker_read_survive_reload(self):
+        from model_catalog import ModelCatalogStore
+        store = ModelCatalogStore(*self.plugin._catalog_scope())
+        store.replace(self._rows())
+        store.remember_efforts("alpha", ("low", "high"))
+        self.plugin._client._effort_vocab.clear()
+        self.plugin.invalidate_catalog_cache()
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("low", "high"))
+            self.assertEqual(self.profile.picker_catalog(False), ["alpha", "beta"])
+        factory.assert_not_called()
+        self.plugin._client._effort_vocab.clear()
+        self.plugin.invalidate_catalog_cache()
+        self.assertEqual(self.profile.supported_reasoning_efforts("alpha"), ("low", "high"))
+
+    def test_friendly_labels_keep_exact_ids_and_metadata(self):
+        with self._direct() as factory:
+            rows = self._rows(("mistral-large-latest", "old-model"))
+            rows[0].update(name="Mistral Large", max_context_length=1_000_000,
+                           capabilities={"completion_chat": True, "vision": True, "reasoning": True})
+            rows[1].update(max_context_length=131_072, deprecation="2027-01-01")
+            factory.return_value.model_catalog.return_value = rows
+            discovered = self.profile.discover_models()
+        self.assertEqual([row["id"] for row in discovered], ["mistral-large-latest", "old-model"])
+        self.assertEqual(discovered[0]["label"], "Mistral Large")
+        self.assertEqual(discovered[0]["note"], "1M ctx · vision · reasoning")
+        self.assertEqual(discovered[1]["label"], "Old Model")
+        self.assertEqual(discovered[1]["note"], "131k ctx · deprecated")
+
+    def test_unnamed_model_label_is_conservative_and_id_remains_exact(self):
+        with self._direct(("zai-glm-5-3",)):
+            row = self.profile.discover_models()[0]
+        self.assertEqual(row["id"], "zai-glm-5-3")
+        self.assertEqual(row["label"], "Zai Glm 5 3")
+
     def test_accounts_card_is_declared_for_the_desktop_providers_page(self):
         card = self.profile.account_card
         self.assertEqual(card["flow"], "pkce")

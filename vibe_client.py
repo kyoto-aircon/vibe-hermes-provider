@@ -89,6 +89,24 @@ def supported_efforts(model: str | None) -> tuple[str, ...] | None:
     return _effort_vocab.get(str(model or ""))
 
 
+def set_effort_persistence(callback: Any = None) -> Any:
+    """Install the profile's cache writer; returns the previous callback for tests."""
+    global _effort_persistence
+    previous = globals().get("_effort_persistence")
+    _effort_persistence = callback
+    return previous
+
+
+def _remember_efforts(model: str, levels: tuple[str, ...]) -> None:
+    _effort_vocab[model] = levels
+    callback = globals().get("_effort_persistence")
+    if callable(callback):
+        try:
+            callback(model, levels)
+        except Exception:
+            pass
+
+
 def _retry_delay(headers: Any, attempt: int) -> float:
     try:
         after = float(headers.get("Retry-After")) if headers is not None else None
@@ -390,6 +408,7 @@ class VibeClient:
         self.timeout = timeout
         self.session_id = session_id or str(uuid.uuid4())
         self._settings = settings
+        self.supported_efforts = supported_efforts
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
         self.is_closed = False
         self._catalog: list[dict[str, Any]] = []
@@ -446,7 +465,7 @@ class VibeClient:
         if temperature is not None:
             payload["temperature"] = temperature
         if reasoning_effort:
-            payload["reasoning_effort"] = clamp_effort(reasoning_effort, supported_efforts(model))
+            payload["reasoning_effort"] = clamp_effort(reasoning_effort, self.supported_efforts(model))
         for key in ("max_tokens", "top_p", "stop", "random_seed", "response_format", "presence_penalty", "frequency_penalty"):
             if extra.get(key) is not None:
                 payload[key] = extra[key]
@@ -478,7 +497,7 @@ class VibeClient:
                     supported = parse_supported_efforts(body)
                     model = str(payload.get("model") or "")
                     if supported and model:
-                        _effort_vocab[model] = supported
+                        _remember_efforts(model, supported)
                         current = payload.get("reasoning_effort")
                         clamped = clamp_effort(current, supported)
                         if clamped != current:
@@ -623,6 +642,15 @@ class VibeClient:
         except Exception:
             return []
         rows = [m for m in (obj.get("data") or []) if isinstance(m, dict) and m.get("id")]
+        for row in rows:
+            published = row.get("reasoning_efforts")
+            if isinstance(published, (list, tuple)):
+                normalized = [level for level in EFFORT_LADDER if level in {
+                    str(item).strip().lower() for item in published
+                }]
+                row["reasoning_efforts"] = normalized
+                if normalized:
+                    _effort_vocab[str(row["id"])] = tuple(normalized)
         if rows:
             self._catalog, self._catalog_at = rows, now
         return rows

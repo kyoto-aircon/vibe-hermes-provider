@@ -1,7 +1,7 @@
 name: hermes-vibe
 label: Mistral Vibe Provider
 kind: model-provider
-version: "0.5.0"
+version: "0.6.0"
 description: >-
   Mistral Vibe for Hermes Agent: Mistral's API with Vibe's credential and
   attribution, so Hermes keeps its loop, tools and context. Direct mode by

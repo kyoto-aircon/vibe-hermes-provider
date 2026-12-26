@@ -47,6 +47,11 @@ def _normalize_row(raw: Any) -> dict[str, Any] | None:
     if not isinstance(capabilities, dict):
         capabilities = {}
     label = raw.get("label")
+    vendor_name = raw.get("name")
+    if (not isinstance(label, str) or not label.strip()) and isinstance(vendor_name, str) and vendor_name.strip():
+        label = vendor_name
+    if not isinstance(label, str) or not label.strip():
+        label = model_id.replace("-", " ").replace("_", " ").title()
     note = raw.get("note")
     if not isinstance(note, str) or not note.strip():
         parts = []
@@ -73,6 +78,11 @@ def _normalize_row(raw: Any) -> dict[str, Any] | None:
         normalized["max_context_length"] = context
     if raw.get("deprecation"):
         normalized["deprecation"] = str(raw["deprecation"])
+    aliases = raw.get("aliases")
+    if isinstance(aliases, (list, tuple)):
+        normalized["aliases"] = [str(alias) for alias in aliases if str(alias).strip()]
+    if raw.get("seeded_from_core") is True:
+        normalized["seeded_from_core"] = True
     efforts = _efforts(raw.get("reasoning_efforts"))
     if efforts is not None:
         normalized["reasoning_efforts"] = list(efforts)
@@ -87,34 +97,47 @@ class ModelCatalogStore:
         self._fingerprint = _fingerprint_hash(fingerprint)
         self._lock = threading.RLock()
         self._entries: list[dict[str, Any]] = []
+        self._learned_efforts: dict[str, tuple[str, ...]] = {}
         self._loaded = False
         self._fetched_at = 0.0
 
-    def _read_disk(self) -> tuple[list[dict[str, Any]], float]:
+    def _read_disk(self) -> tuple[list[dict[str, Any]], float, dict[str, tuple[str, ...]]]:
         try:
             payload = json.loads(self.cache_path.read_text(encoding="utf-8-sig"))
             if (
                 payload.get("version") != _SCHEMA_VERSION
                 or payload.get("fingerprint") != self._fingerprint
                 or not isinstance(payload.get("models"), list)
+                or not isinstance(payload.get("learned_efforts", {}), dict)
             ):
-                return [], 0.0
+                return [], 0.0, {}
             rows = [_normalize_row(raw) for raw in payload["models"]]
-            if not rows or any(row is None for row in rows):
-                return [], 0.0
+            if any(row is None for row in rows):
+                return [], 0.0, {}
             entries = [row for row in rows if row is not None]
             if len({row["id"] for row in entries}) != len(entries):
-                return [], 0.0
+                return [], 0.0, {}
             fetched_at = payload.get("fetched_at")
-            return entries, float(fetched_at) if isinstance(fetched_at, (int, float)) else 0.0
+            learned = {}
+            published = payload.get("learned_efforts", {})
+            for model, levels in published.items():
+                if isinstance(model, str) and model.strip():
+                    efforts = _efforts(levels)
+                    if efforts is not None:
+                        learned[model.strip()] = efforts
+            if not entries and not learned:
+                return [], 0.0, {}
+            timestamp = float(fetched_at) if isinstance(fetched_at, (int, float)) and not isinstance(fetched_at, bool) else 0.0
+            return entries, timestamp, learned
         except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
-            return [], 0.0
+            return [], 0.0, {}
 
     def load(self) -> "ModelCatalogStore":
         with self._lock:
-            entries, fetched_at = self._read_disk()
+            entries, fetched_at, learned = self._read_disk()
             self._entries = entries
             self._fetched_at = fetched_at
+            self._learned_efforts = learned
             self._loaded = True
             return self
 
@@ -132,9 +155,13 @@ class ModelCatalogStore:
 
     def efforts(self, model: str) -> tuple[str, ...] | None:
         model = str(model or "").strip()
-        for entry in self.entries():
-            if entry["id"] == model:
-                return _efforts(entry.get("reasoning_efforts"))
+        with self._lock:
+            self._ensure_loaded()
+            if model in self._learned_efforts:
+                return self._learned_efforts[model]
+            for entry in self._entries:
+                if entry["id"] == model:
+                    return _efforts(entry.get("reasoning_efforts"))
         return None
 
     def _write(self) -> bool:
@@ -156,6 +183,7 @@ class ModelCatalogStore:
                 "fingerprint": self._fingerprint,
                 "fetched_at": self._fetched_at,
                 "models": self._entries,
+                "learned_efforts": self._learned_efforts,
             }
             temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             temporary.replace(self.cache_path)
@@ -189,6 +217,14 @@ class ModelCatalogStore:
             self._entries = entries
             self._fetched_at = time.time()
             self._loaded = True
+            for entry in entries:
+                learned_level = self._learned_efforts.get(entry["id"])
+                if learned_level is not None:
+                    entry["reasoning_efforts"] = list(learned_level)
+                elif entry["id"] in learned and "reasoning_efforts" not in entry:
+                    efforts = _efforts(learned[entry["id"]])
+                    if efforts is not None:
+                        entry["reasoning_efforts"] = list(efforts)
             if not self._write():
                 self._entries, self._fetched_at, self._loaded = previous
                 return False
@@ -197,24 +233,23 @@ class ModelCatalogStore:
     def remember_efforts(self, model: str, levels: Iterable[str] | None) -> bool:
         """Persist a learned vocabulary without changing catalog membership."""
         model = str(model or "").strip()
+        if not model:
+            return False
         efforts = _efforts(tuple(levels) if levels is not None else None)
         if efforts is None:
             return False
         with self._lock:
             self._ensure_loaded()
+            self._learned_efforts[model] = efforts
             for entry in self._entries:
                 if entry["id"] == model:
-                    if efforts:
-                        entry["reasoning_efforts"] = list(efforts)
-                    else:
-                        entry.pop("reasoning_efforts", None)
-                        entry["reasoning_efforts"] = []
-                    return self._write()
-            return False
+                    entry["reasoning_efforts"] = list(efforts)
+            return self._write()
 
     def invalidate_memory(self) -> None:
         """Forget process state only; the next read can restore the disk snapshot."""
         with self._lock:
             self._entries = []
+            self._learned_efforts = {}
             self._fetched_at = 0.0
             self._loaded = True

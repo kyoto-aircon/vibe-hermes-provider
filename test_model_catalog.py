@@ -17,7 +17,7 @@ from model_catalog import ModelCatalogStore  # noqa: E402
 def row(model_id: str, **extra):
     return {
         "id": model_id,
-        "label": extra.pop("label", model_id),
+        "label": extra.pop("label", None),
         "note": extra.pop("note", ""),
         "capabilities": extra.pop("capabilities", {"completion_chat": True}),
         **extra,
@@ -97,12 +97,12 @@ class ModelCatalogStoreTest(unittest.TestCase):
 
         self.assertTrue(store.remember_efforts("alpha", ("low", "high", "max")))
         self.assertTrue(store.remember_efforts("beta", ()))
-        self.assertFalse(store.remember_efforts("missing", ("low",)))
+        self.assertTrue(store.remember_efforts("missing", ("low",)))
 
         loaded = self.store().load()
         self.assertEqual(loaded.efforts("alpha"), ("low", "high", "max"))
         self.assertEqual(loaded.efforts("beta"), ())
-        self.assertIsNone(loaded.efforts("missing"))
+        self.assertEqual(loaded.efforts("missing"), ("low",))
 
     def test_invalidate_memory_preserves_disk(self):
         store = self.store()
@@ -120,6 +120,34 @@ class ModelCatalogStoreTest(unittest.TestCase):
         payload = self.path.read_text(encoding="utf-8")
         self.assertNotIn(secret, payload)
         self.assertNotIn("credential", payload)
+
+    def test_vendor_name_and_aliases_are_preserved_as_nonsecret_metadata(self):
+        self.store().replace([row("model-id", name="Friendly Name", aliases=["friendly", "old-id"])])
+        entry = self.store().load().entries()[0]
+        self.assertEqual(entry["label"], "Friendly Name")
+        self.assertEqual(entry["aliases"], ["friendly", "old-id"])
+
+    def test_learned_efforts_are_retained_when_a_model_disappears(self):
+        store = self.store()
+        self.assertFalse(store.remember_efforts(" ", ("low",)))
+        self.assertTrue(store.remember_efforts("future-model", ("low", "high")))
+        self.assertEqual(self.store().load().efforts("future-model"), ("low", "high"))
+        store.replace([row("alpha"), row("beta")])
+        self.assertEqual(self.store().load().efforts("future-model"), ("low", "high"))
+        store.replace([row("alpha"), row("future-model"), row("beta")])
+        self.assertEqual(self.store().load().efforts("future-model"), ("low", "high"))
+        store.replace([row("alpha"), row("beta")])
+        store.replace([row("alpha"), row("future-model"), row("beta")])
+        self.assertEqual(self.store().load().efforts("future-model"), ("low", "high"))
+
+    def test_seeded_source_marker_and_timestamp_survive(self):
+        store = self.store()
+        store.replace([row("alpha", seeded_from_core=True)])
+        store._fetched_at = 1234.5
+        self.assertTrue(store._write())
+        loaded = self.store().load()
+        self.assertTrue(loaded.entries()[0]["seeded_from_core"])
+        self.assertEqual(loaded._fetched_at, 1234.5)
 
 
 if __name__ == "__main__":

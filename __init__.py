@@ -50,13 +50,13 @@ _bin = _load_sibling("vibe_binary")
 _client = _load_sibling("vibe_client")
 _oauth = _load_sibling("vibe_oauth")
 _catalog = _load_sibling("model_catalog")
+_client.set_effort_persistence(lambda model, levels: remember_model_efforts(model, levels))
 
 _AUTH_TOKENS = (
     "sign in", "sign-in", "signin", "log in", "login", "unauthorised", "unauthorized",
     "not authenticated", "authentication", "no api key", "setup",
 )
 
-_MODELS_TTL_SECONDS = 60.0
 _CORE_CACHE_TTL_SECONDS = 3600.0
 _models_cache: list[str] = []
 _models_cached_at = 0.0
@@ -147,34 +147,6 @@ class VibeACPClient(ACPClient):
 # ── direct mode ───────────────────────────────────────────────────────────────
 
 
-def _live_model_ids() -> list[str] | None:
-    """The ids the account offers right now, briefly cached. Nothing is pinned.
-
-    Two seams ask for the same list inside one process: the picker's ``fetch_models`` and
-    the setup flow's ``discover_models``. The cache keeps that to one request, and the
-    short lifetime means a new model shows up a minute later.
-    """
-    global _models_cache, _models_cached_at, _notes_cache
-    if _models_cache and time.monotonic() - _models_cached_at < _MODELS_TTL_SECONDS:
-        return list(_models_cache)
-    notes: dict[str, str] = {}
-    try:
-        if _mode() == "acp":
-            ids = list(VibeACPClient().list_models())
-        else:
-            client = _client.VibeClient()
-            ids = list(client.list_models())
-            try:
-                notes = client.model_notes()
-            except Exception:
-                notes = {}
-    except Exception:
-        return None
-    if ids:
-        _models_cache, _models_cached_at, _notes_cache = ids, time.monotonic(), notes
-    return ids or None
-
-
 def _hermes_home_dir() -> Path:
     """Resolve the active profile's home exactly as core does."""
     if home := os.environ.get("HERMES_HOME", "").strip():
@@ -240,23 +212,27 @@ def read_core_disk_models() -> tuple[list[str], float] | None:
         return None
 
 
-def _chat_rows(rows: Any) -> list[dict[str, Any]]:
+def _chat_rows(rows: Any) -> list[dict[str, Any]] | None:
+    """Validate the entire live response before any row can replace the good cache."""
     if not isinstance(rows, (list, tuple)):
-        return []
+        return None
     result = []
     seen = set()
     for raw in rows:
         if not isinstance(raw, dict):
-            continue
-        model = str(raw.get("id") or "").strip()
+            return None
+        model = raw.get("id")
+        if not isinstance(model, str) or not model.strip() or model.strip() in seen:
+            return None
+        model = model.strip()
         capabilities = raw.get("capabilities")
-        if not model or model in seen:
-            continue
+        if capabilities is not None and not isinstance(capabilities, dict):
+            return None
         if isinstance(capabilities, dict) and capabilities.get("completion_chat") is False:
             continue
         result.append(raw)
         seen.add(model)
-    return result
+    return result or None
 
 
 def _live_catalog_rows(*, refresh: bool = False) -> list[dict[str, Any]] | None:
@@ -265,7 +241,7 @@ def _live_catalog_rows(*, refresh: bool = False) -> list[dict[str, Any]] | None:
         return [{"id": model, "capabilities": {"completion_chat": True}} for model in ids]
     client = _client.VibeClient()
     rows = client.model_catalog(refresh=refresh)
-    return _chat_rows(rows) or None
+    return _chat_rows(rows)
 
 
 def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | None:
@@ -312,6 +288,31 @@ def picker_catalog(force_refresh: bool = False) -> list[str] | None:
         return [entry["id"] for entry in entries] if entries else None
     except Exception:
         return None
+
+
+def supported_model_efforts(model: str | None) -> tuple[str, ...] | None:
+    """Cache-only tri-state lookup; no client construction or network on request paths."""
+    model = str(model or "").strip()
+    if not model:
+        return None
+    learned = _client.supported_efforts(model)
+    if learned is not None:
+        return learned
+    try:
+        with _catalog_lock:
+            return _get_catalog_store().efforts(model)
+    except Exception:
+        return None
+
+
+def remember_model_efforts(model: str, levels: tuple[str, ...]) -> bool:
+    """Persist a vendor-learned vocabulary alongside its model's catalog row."""
+    _client._effort_vocab[str(model)] = tuple(levels)
+    try:
+        with _catalog_lock:
+            return _get_catalog_store().remember_efforts(model, levels)
+    except Exception:
+        return False
 
 
 def invalidate_catalog_cache() -> None:
@@ -533,7 +534,9 @@ class VibeProfile(ProviderProfile):
         # the provider never spends the shared MISTRAL_API_KEY.
         if _client.vibe_native_key() or not _client.env_key_allowed():
             client_kwargs.pop("api_key", None)
-        return _client.VibeClient(**client_kwargs)
+        client = _client.VibeClient(**client_kwargs)
+        client.supported_efforts = supported_model_efforts
+        return client
 
     def fetch_models(
         self,
@@ -559,8 +562,8 @@ class VibeProfile(ProviderProfile):
         invalidate_catalog_cache()
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
-        """Levels Mistral accepts for *model*, once a 400 has told us; None while unknown."""
-        return _client.supported_efforts(model)
+        """Levels cached for *model*; None while unknown, () when reasoning is unsupported."""
+        return supported_model_efforts(model)
 
 
 register_provider(
@@ -591,8 +594,8 @@ register_provider(
         disconnect_account=_disconnect_account,
         # Authoritative live/catalog results; never merge static fallbacks back in.
         picker_catalog=picker_catalog,
-        # Reasoning levels per model, learned from Mistral's own 400 and clamped in the client.
-        setup_reasoning_efforts=_client.supported_efforts,
+        # Reasoning levels per model from the shared cache and Mistral's own 400 responses.
+        setup_reasoning_efforts=supported_model_efforts,
         # Shown in the picker when the live list cannot be fetched; tool-calling chat models only.
         fallback_models=("mistral-vibe-cli-latest", "mistral-large-4-0", "zai-glm-5-3", "deepseek-v4-1-flash-1017"),
         model_aliases={

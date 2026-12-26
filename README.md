@@ -138,24 +138,40 @@ Provider id: `vibe`. Aliases kept so older commands keep working: `vibe-acp`,
 ## Which models you can pick
 
 The list comes from your account, not from this repo: `mistral-large-4-0`,
-`zai-glm-5-3`, whatever your key offers right now. Two host seams read it —
-`fetch_models()` for the `/model` picker and the Desktop model list, `discover_models()`
-for `hermes model` setup — and both share one read, cached for 60 seconds. Only models
-whose `capabilities.completion_chat` is true are offered (the same endpoint also lists
-embeddings, OCR, TTS and transcription models), and each row is annotated with its
-context length, vision and reasoning support. When the list cannot be fetched the
-curated `fallback_models` are shown instead.
+`zai-glm-5-3`, whatever your key offers right now. Normal picker opens use a
+credential-scoped persistent cache under Hermes' cache directory, so the last
+known-good list survives restarts and performs no network request. Explicit
+**Refresh** fetches the complete chat catalog and atomically replaces that cache:
+new models appear and deleted models are removed. Failed, empty, or malformed
+refreshes retain the last good list. A cold cache can seed from Hermes' own
+same-credential, non-fallback provider cache; static fallback models are only a
+first-run fallback and are never merged into a successful catalog.
+
+`fetch_models()` and `discover_models()` share the same snapshot. Only models
+whose `capabilities.completion_chat` is not false are offered (the endpoint also
+lists embeddings, OCR, TTS and transcription models). Picker rows retain exact
+model IDs and add readable labels plus concise context/vision/reasoning/deprecation
+notes. Cache files contain only a hashed credential identity and non-secret model
+metadata, never the credential itself.
 
 Short aliases work in `/model`: `vibe`, `large`, `glm`, `glm-flash`, `deepseek`.
 
 ### Reasoning effort
 
 Mistral validates `reasoning_effort` per model and answers a 400 that names the levels
-it accepts (`mistral-large-4-0`: low/medium/high; `zai-glm-5-3`: low/high/max;
-`mistral-vibe-cli-latest`: none/high). The client reads that list, remembers it for the
-process, clamps the requested level to the nearest weaker supported one (never
-escalating, `none` never a downgrade target), and retries once. `supported_reasoning_efforts`
-and `setup_reasoning_efforts` expose the learned levels to Hermes.
+it accepts. The client clamps the requested level to the nearest weaker supported one
+(never escalating, `none` never a downgrade target) and retries once. Levels published
+by the catalog and levels learned from those 400 responses are cached per model across
+restarts. Normal thinking lookups and requests read only that cache; they do not fetch
+model capabilities or perform network I/O beyond the model request itself.
+`supported_reasoning_efforts` and `setup_reasoning_efforts` expose the tri-state result:
+unknown (`None`), no reasoning parameter (`()`), or known levels.
+
+**Desktop limitation:** this Hermes version's Thinking menu reads core's declared
+per-model `reasoning_efforts`, not the plugin's `supported_reasoning_efforts` hook.
+The plugin therefore clamps outgoing requests correctly but cannot dynamically populate
+that menu. Exposing cached declarations there needs a core change to apply the profile
+lookup when building Desktop capabilities; no core monkeypatch is used here.
 
 ## How it compares
 
@@ -205,7 +221,7 @@ separately.
 ## Tests
 
 ```sh
-python -m unittest test_vibe_binary test_profile_catalog test_vibe_client test_vibe_oauth
+python -m unittest discover -p 'test_*.py'
 ```
 
 All suites are standard-library only, so they run without Hermes, without Vibe and

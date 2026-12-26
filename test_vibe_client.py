@@ -191,6 +191,17 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(thinking, "17*23 is 391")
         self.assertTrue(all(isinstance(c.choices[0].delta.content, (str, type(None))) for c in chunks if c.choices))
 
+    def test_a_400_persists_levels_through_the_installed_callback(self):
+        learned = []
+        previous = vibe_client.set_effort_persistence(lambda model, levels: learned.append((model, levels)))
+        self.addCleanup(vibe_client.set_effort_persistence, previous)
+        self.stub.status = 400
+        self.stub.body = json.dumps({"message": "reasoning_effort max is not supported for this model, "
+                                                "supported values: ['low', 'high']"}).encode()
+        with self.assertRaises(vibe_client.VibeAPIError):
+            self._client().chat.completions.create(model="alpha", messages=[], reasoning_effort="max")
+        self.assertEqual(learned, [("alpha", ("low", "high"))])
+
     def test_reasoning_replay_is_sent_as_thinking_chunks(self):
         self.stub.body = json.dumps(
             {"model": "m", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
@@ -265,13 +276,24 @@ class VibeClientTest(unittest.TestCase):
     def test_model_notes_describe_context_vision_and_reasoning(self):
         self.stub.models = [
             {"id": "mistral-large-4-0", "max_context_length": 1048576,
-             "capabilities": {"completion_chat": True, "vision": True, "reasoning": True}},
+              "capabilities": {"completion_chat": True, "vision": True, "reasoning": True}},
             {"id": "old-model", "max_context_length": 131072, "deprecation": "2027-01-01T00:00:00Z",
-             "capabilities": {"completion_chat": True}},
+              "capabilities": {"completion_chat": True}},
         ]
         notes = self._client().model_notes()
         self.assertEqual(notes["mistral-large-4-0"], "1M ctx · vision · reasoning")
         self.assertEqual(notes["old-model"], "131k ctx · deprecated")
+
+    def test_catalog_reasoning_levels_are_read_without_inference(self):
+        self.stub.models = [
+            {"id": "alpha", "capabilities": {"completion_chat": True, "reasoning": True},
+             "reasoning_efforts": ["high", "low", "unsupported", "high"]},
+            {"id": "plain", "capabilities": {"completion_chat": True}, "reasoning_efforts": []},
+        ]
+        client = self._client()
+        rows = client.model_catalog()
+        self.assertEqual(rows[0]["reasoning_efforts"], ["low", "high"])
+        self.assertEqual(rows[1]["reasoning_efforts"], [])
 
     def test_supported_efforts_are_parsed_from_both_mistral_messages(self):
         enum_shape = (
