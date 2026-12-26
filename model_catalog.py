@@ -7,6 +7,7 @@ before it reaches disk, and a different fingerprint cannot read the snapshot.
 from __future__ import annotations
 
 import copy
+import contextlib
 import hashlib
 import json
 import os
@@ -17,6 +18,54 @@ from typing import Any, Iterable
 
 _SCHEMA_VERSION = 1
 _EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+_LOCK_TIMEOUT_SECONDS = 5.0
+_LOCK_POLL_SECONDS = 0.02
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Serialize one cache's read-merge-write transaction across processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt" and os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timed out waiting for catalog lock: {path}")
+                    time.sleep(_LOCK_POLL_SECONDS)
+        else:
+            import fcntl
+            deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timed out waiting for catalog lock: {path}")
+                    time.sleep(_LOCK_POLL_SECONDS)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(descriptor)
 
 
 def _fingerprint_hash(value: str) -> str:
@@ -195,7 +244,25 @@ class ModelCatalogStore:
                 pass
             return False
 
-    def replace(self, rows: Iterable[dict[str, Any]] | None, learned_efforts: dict[str, Any] | None = None) -> bool:
+    def _commit(self, mutate: Any) -> bool:
+        """Reload under the cache lock, apply one mutation, and commit it atomically."""
+        with self._lock:
+            previous = (
+                copy.deepcopy(self._entries), self._fetched_at,
+                self._loaded, dict(self._learned_efforts),
+            )
+            try:
+                with _file_lock(self.cache_path.with_name(self.cache_path.name + ".lock")):
+                    self.load()
+                    mutate()
+                    if self._write():
+                        return True
+            except (OSError, TimeoutError):
+                pass
+            self._entries, self._fetched_at, self._loaded, self._learned_efforts = previous
+            return False
+
+    def replace(self, rows: Iterable[dict[str, Any]] | None, learned_efforts: dict[str, Any] | None = None, *, fetched_at: float | None = None) -> bool:
         """Atomically replace the snapshot; invalid input leaves the old one intact."""
         if rows is None:
             return False
@@ -207,9 +274,8 @@ class ModelCatalogStore:
         if len(set(ids)) != len(ids):
             return False
         learned = dict(learned_efforts) if isinstance(learned_efforts, dict) else {}
-        with self._lock:
-            self._ensure_loaded()
-            previous = (self._entries, self._fetched_at, self._loaded, self._learned_efforts)
+
+        def mutate() -> None:
             retained_learned = dict(self._learned_efforts)
             for entry in entries:
                 model = entry["id"]
@@ -232,12 +298,10 @@ class ModelCatalogStore:
                     retained_learned[model] = efforts
             self._entries = entries
             self._learned_efforts = retained_learned
-            self._fetched_at = time.time()
+            self._fetched_at = time.time() if fetched_at is None else float(fetched_at)
             self._loaded = True
-            if not self._write():
-                self._entries, self._fetched_at, self._loaded, self._learned_efforts = previous
-                return False
-            return True
+
+        return self._commit(mutate)
 
     def remember_efforts(self, model: str, levels: Iterable[str] | None) -> bool:
         """Persist a learned vocabulary without changing catalog membership."""
@@ -247,24 +311,16 @@ class ModelCatalogStore:
         efforts = _efforts(tuple(levels) if levels is not None else None)
         if efforts is None:
             return False
-        with self._lock:
-            self._ensure_loaded()
-            previous_entries = copy.deepcopy(self._entries)
-            previous_learned = dict(self._learned_efforts)
+
+        def mutate() -> None:
             self._learned_efforts[model] = efforts
             for entry in self._entries:
                 if entry["id"] == model:
                     entry["reasoning_efforts"] = list(efforts)
-            if self._write():
-                return True
-            self._entries = previous_entries
-            self._learned_efforts = previous_learned
-            return False
+
+        return self._commit(mutate)
 
     def invalidate_memory(self) -> None:
-        """Forget process state only; the next read can restore the disk snapshot."""
+        """Forget process state only; the next read restores the disk snapshot."""
         with self._lock:
-            self._entries = []
-            self._learned_efforts = {}
-            self._fetched_at = 0.0
-            self._loaded = True
+            self._loaded = False

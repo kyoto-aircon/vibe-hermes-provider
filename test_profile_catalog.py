@@ -113,6 +113,7 @@ class CatalogSeamTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.home = pathlib.Path(self.temp.name)
         self.cache_path = self.home / "cache" / "vibe" / "models-test.json"
+        self.unpatched_catalog_scope = self.plugin._catalog_scope
         for name, value in (
             ("_catalog_scope", (self.cache_path, "credential-a")),
             ("_core_credential_fingerprint", "core-fp"),
@@ -630,7 +631,8 @@ class CatalogSeamTest(unittest.TestCase):
             return f"e30.{payload}.signature"
         first = token(issued=1)
         rotated = token(issued=2)
-        with mock.patch.object(self.plugin, "_credential_source",
+        with mock.patch.object(self.plugin, "_catalog_scope", self.unpatched_catalog_scope), \
+             mock.patch.object(self.plugin, "_credential_source",
                                side_effect=[("Vibe OIDC sign-in (ID token)", first),
                                             ("Vibe OIDC sign-in (ID token)", rotated),
                                             ("Vibe OIDC sign-in (ID token)", token(subject="user-2")),

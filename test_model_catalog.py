@@ -164,8 +164,11 @@ class ModelCatalogStoreTest(unittest.TestCase):
         try:
             deadline = time.monotonic() + 15
             while not ready.exists():
-                self.assertIsNone(child.poll(), child.communicate())
-                self.assertLess(time.monotonic(), deadline)
+                returncode = child.poll()
+                if returncode is not None:
+                    stdout, stderr = child.communicate()
+                    self.fail(f"child exited before ready ({returncode}): {stdout}{stderr}")
+                self.assertLess(time.monotonic(), deadline, "child did not become ready")
                 time.sleep(0.01)
             self.store().replace([row("new-a")])
             proceed.write_text("go", encoding="utf-8")

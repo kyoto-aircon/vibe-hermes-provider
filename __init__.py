@@ -256,10 +256,7 @@ def _catalog_entries(*, force_refresh: bool = False) -> list[dict[str, Any]] | N
             if seeded is not None:
                 ids, age = seeded
                 rows = [{"id": model, "seeded_from_core": True} for model in ids]
-                if store.replace(rows):
-                    # Preserve core's source timestamp for metadata-light seeded rows.
-                    store._fetched_at = time.time() - age
-                    store._write()
+                if store.replace(rows, fetched_at=time.time() - age):
                     return store.entries()
         try:
             rows = _live_catalog_rows(refresh=force_refresh)
@@ -314,10 +311,6 @@ def invalidate_catalog_cache() -> None:
     """Core Refresh clears process state first; persistent good data must survive it."""
     global _active_catalog_store, _active_catalog_scope, _models_cache, _models_cached_at, _notes_cache
     with _catalog_lock:
-        if _active_catalog_store is not None:
-            _active_catalog_store.invalidate_memory()
-        _active_catalog_store = None
-        _active_catalog_scope = None
         _models_cache = []
         _models_cached_at = 0.0
         _notes_cache = {}
