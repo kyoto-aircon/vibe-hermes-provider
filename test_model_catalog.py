@@ -1,0 +1,126 @@
+"""Persistent, credential-scoped model catalog behavior."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from model_catalog import ModelCatalogStore  # noqa: E402
+
+
+def row(model_id: str, **extra):
+    return {
+        "id": model_id,
+        "label": extra.pop("label", model_id),
+        "note": extra.pop("note", ""),
+        "capabilities": extra.pop("capabilities", {"completion_chat": True}),
+        **extra,
+    }
+
+
+class ModelCatalogStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = pathlib.Path(self.temp.name) / "cache" / "vibe-models.json"
+
+    def store(self, fingerprint="credential-a"):
+        return ModelCatalogStore(self.path, fingerprint)
+
+    def test_rows_survive_a_new_store_instance(self):
+        self.store().replace([row("alpha"), row("beta", note="128k ctx")])
+
+        loaded = self.store().load()
+
+        self.assertEqual(loaded.ids(), ["alpha", "beta"])
+        self.assertEqual(loaded.entries()[1]["note"], "128k ctx")
+
+    def test_public_readers_return_defensive_copies(self):
+        store = self.store()
+        store.replace([row("alpha", capabilities={"completion_chat": True, "vision": True})])
+        store.load()
+
+        entries = store.entries()
+        entries[0]["id"] = "changed"
+        entries[0]["capabilities"]["vision"] = False
+        ids = store.ids()
+        ids.append("changed")
+
+        self.assertEqual(store.ids(), ["alpha"])
+        self.assertEqual(store.entries()[0]["id"], "alpha")
+        self.assertTrue(store.entries()[0]["capabilities"]["vision"])
+
+    def test_another_credential_cannot_read_or_overwrite_the_cache(self):
+        self.store("credential-a").replace([row("alpha")])
+        other = self.store("credential-b")
+
+        self.assertEqual(other.load().ids(), [])
+        self.assertFalse(other.replace([row("beta")]))
+
+        self.assertEqual(self.store("credential-a").load().ids(), ["alpha"])
+        self.assertEqual(other.load().ids(), [])
+
+    def test_malformed_cache_is_ignored(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("not json", encoding="utf-8")
+        self.assertEqual(self.store().load().ids(), [])
+
+        self.path.write_text(json.dumps({"version": 1, "models": "wrong"}), encoding="utf-8")
+        self.assertEqual(self.store().load().ids(), [])
+
+    def test_replace_reconciles_additions_and_removals(self):
+        store = self.store()
+        store.replace([row("alpha"), row("beta")])
+
+        store.replace([row("beta"), row("gamma")])
+
+        self.assertEqual(store.load().ids(), ["beta", "gamma"])
+
+    def test_invalid_replacement_retains_the_last_good_snapshot(self):
+        store = self.store()
+        store.replace([row("alpha"), row("beta")])
+
+        for invalid in ([], None, [row("alpha"), {"note": "missing id"}], [row("alpha"), row("alpha")]):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(store.replace(invalid))
+                self.assertEqual(store.load().ids(), ["alpha", "beta"])
+
+    def test_learned_efforts_survive_reload_and_unknown_is_none(self):
+        store = self.store()
+        store.replace([row("alpha"), row("beta")])
+
+        self.assertTrue(store.remember_efforts("alpha", ("low", "high", "max")))
+        self.assertTrue(store.remember_efforts("beta", ()))
+        self.assertFalse(store.remember_efforts("missing", ("low",)))
+
+        loaded = self.store().load()
+        self.assertEqual(loaded.efforts("alpha"), ("low", "high", "max"))
+        self.assertEqual(loaded.efforts("beta"), ())
+        self.assertIsNone(loaded.efforts("missing"))
+
+    def test_invalidate_memory_preserves_disk(self):
+        store = self.store()
+        store.replace([row("alpha")])
+
+        store.invalidate_memory()
+
+        self.assertEqual(store.ids(), [])
+        self.assertEqual(store.load().ids(), ["alpha"])
+
+    def test_raw_credential_is_not_written_to_disk(self):
+        secret = "super-secret-credential"
+        self.store(secret).replace([row("alpha")])
+
+        payload = self.path.read_text(encoding="utf-8")
+        self.assertNotIn(secret, payload)
+        self.assertNotIn("credential", payload)
+
+
+if __name__ == "__main__":
+    unittest.main()
