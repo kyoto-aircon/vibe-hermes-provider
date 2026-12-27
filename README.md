@@ -297,6 +297,11 @@ billing check above after a reset.
 
 ## Roadmap
 
+- Thinking menu that lists only the levels each model supports. Needs a Hermes core
+  change: `explicit_route_efforts` (`agent/reasoning_effort.py`), which feeds both the
+  Desktop menu and `/reasoning`, should fall back to the profile's
+  `supported_reasoning_efforts`. The plugin already provides that data. Until then the
+  menu shows every level and the plugin adjusts the pick to one the model accepts.
 - Headless `vibe -p` as a third mode (for when the direct call is rejected).
 - Multiple Vibe accounts in the pool with rotation (the pool already stores the console
   key; selection is still first-entry).
