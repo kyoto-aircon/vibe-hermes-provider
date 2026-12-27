@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 import pathlib
 import sys
 import threading
@@ -326,6 +328,23 @@ class VibeClientTest(unittest.TestCase):
         self.assertEqual(vibe_client.clamp_effort("none", ("low", "high")), "low")
         self.assertEqual(vibe_client.clamp_effort("high", ("low", "high")), "high")
         self.assertEqual(vibe_client.clamp_effort("weird", ("low", "high")), "weird")
+
+    def test_a_model_without_reasoning_drops_the_field_and_retries(self):
+        body = json.dumps({"message": "reasoning_effort is not enabled for this model", "code": "3051"}).encode()
+        sent = []
+
+        def urlopen(request, timeout=None):
+            sent.append(json.loads(request.data))
+            if "reasoning_effort" in sent[-1]:
+                raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(body))
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode())
+
+        client = vibe_client.VibeClient(api_key="k")
+        with mock.patch.object(vibe_client.urllib.request, "urlopen", urlopen):
+            for _ in range(2):
+                reply = client.chat.completions.create(model="code", messages=[], reasoning_effort="high")
+                self.assertEqual(reply.choices[0].message.content, "ok")
+        self.assertEqual(["reasoning_effort" in payload for payload in sent], [True, False, False])
 
     def test_a_400_teaches_the_levels_clamps_and_retries_once(self):
         self.stub.status = 400

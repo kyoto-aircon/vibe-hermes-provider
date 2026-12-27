@@ -58,6 +58,8 @@ _AUTH_TOKENS = (
 )
 
 _CORE_CACHE_TTL_SECONDS = 3600.0
+#: Offered only until this account's catalog has been read once; tool-calling chat models.
+_STATIC_FALLBACK_MODELS = ("mistral-vibe-cli-latest", "mistral-large-4-0", "zai-glm-5-3", "deepseek-v4-1-flash-1017")
 _models_cache: list[str] = []
 _models_cached_at = 0.0
 _notes_cache: dict[str, str] = {}
@@ -150,6 +152,11 @@ class VibeACPClient(ACPClient):
 
 def _hermes_home_dir() -> Path:
     """Resolve the active profile's home exactly as core does."""
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home())
+    except ImportError:
+        pass
     if home := os.environ.get("HERMES_HOME", "").strip():
         return Path(home).expanduser()
     if sys.platform == "win32" and (local := os.environ.get("LOCALAPPDATA", "").strip()):
@@ -312,9 +319,18 @@ def picker_catalog(force_refresh: bool = False) -> list[str] | None:
     """Authoritative picker IDs: cache-first normally, reconcile only on Refresh."""
     try:
         entries = _catalog_entries(force_refresh=bool(force_refresh))
-        return [entry["id"] for entry in entries] if entries else None
+        return [entry["id"] for entry in _catalog.picker_rows(entries)] or None if entries else None
     except Exception:
         return None
+
+
+def _cached_entries() -> list[dict[str, Any]]:
+    """The account's catalog as last saved; never fetches, never raises."""
+    try:
+        with _catalog_lock:
+            return _get_catalog_store().entries()
+    except Exception:
+        return []
 
 
 def supported_model_efforts(model: str | None) -> tuple[str, ...] | None:
@@ -361,6 +377,7 @@ def _console_login(open_browser: bool = True) -> bool:
     result = _oauth.console_login(on_url=show)
     key = str(result.get("api_key") or "")
     _oauth.save_console_key(key)
+    picker_catalog(True)  # so the first picker open already lists this account's models
     identity = result.get("identity") or {}
     who = identity.get("email") or identity.get("workspace_name") or identity.get("name") or ""
     print(f"Signed in to Vibe for Hermes{f' as {who}' if who else ''}.")
@@ -448,6 +465,7 @@ def _save_login_tokens(tokens: dict[str, Any], session: Any = None) -> dict[str,
     endpoint = str(getattr(session, "_token_endpoint", "") or tokens.get("token_endpoint") or "")
     stored = _oauth._tokens_from_response(tokens, token_endpoint=endpoint)
     _oauth.save_tokens(stored)
+    picker_catalog(True)
     return {}
 
 
@@ -455,6 +473,7 @@ def _save_console_key(result: Any) -> dict[str, Any]:
     key = str((result or {}).get("api_key") or "") if isinstance(result, dict) else ""
     if key:
         _oauth.save_console_key(key)
+        picker_catalog(True)
     return {}
 
 
@@ -576,8 +595,55 @@ class VibeProfile(ProviderProfile):
             return None
         return [
             {"id": entry["id"], "label": entry.get("label") or entry["id"], "note": entry.get("note", "")}
-            for entry in entries
+            for entry in _catalog.picker_rows(entries)
         ]
+
+    # Core reads the next two as plain fields. They are properties so they follow the saved
+    # catalog; the setters exist because the base dataclass assigns them on construction.
+    @property
+    def fallback_models(self) -> tuple[str, ...]:
+        """Core shows this list whenever its own cache is cold, which any provider's token
+        refresh causes, so it has to be the account's catalog and not a stub."""
+        rows = _catalog.picker_rows(_cached_entries())
+        return tuple(entry["id"] for entry in rows) or _STATIC_FALLBACK_MODELS
+
+    @fallback_models.setter
+    def fallback_models(self, value: Any) -> None:
+        pass
+
+    @property
+    def model_capabilities(self) -> dict[str, dict[str, Any]]:
+        """Per-model metadata for core: the Thinking control, image routing, context window."""
+        declared: dict[str, dict[str, Any]] = {}
+        for entry in _cached_entries():
+            fields: dict[str, Any] = {}
+            if context := entry.get("max_context_length"):
+                fields["context_window"] = context
+            for ours, core in (("reasoning", "supports_reasoning"), ("vision", "supports_vision"),
+                               ("function_calling", "supports_tools")):
+                if ours in entry["capabilities"]:
+                    fields[core] = entry["capabilities"][ours]
+            if fields:
+                declared[entry["id"]] = fields
+        return declared
+
+    @model_capabilities.setter
+    def model_capabilities(self, value: Any) -> None:
+        pass
+
+    def get_model_context_length(self, model: str) -> int | None:
+        return self.model_capabilities.get(str(model or "").strip(), {}).get("context_window")
+
+    def build_api_kwargs_extras(
+        self, *, reasoning_config: dict | None = None, model: str | None = None, **context: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Send the chosen effort, at a level the model takes. Unset keeps Mistral's default."""
+        config = reasoning_config if isinstance(reasoning_config, dict) else {}
+        effort = "none" if config.get("enabled") is False else config.get("effort")
+        supported = self.supported_reasoning_efforts(model)
+        if not effort or supported == ():
+            return {}, {}
+        return {}, {"reasoning_effort": _client.clamp_effort(effort, supported)}
 
     def invalidate_catalog_cache(self) -> None:
         invalidate_catalog_cache()
@@ -617,8 +683,6 @@ register_provider(
         picker_catalog=picker_catalog,
         # Reasoning levels per model from the shared cache and Mistral's own 400 responses.
         setup_reasoning_efforts=supported_model_efforts,
-        # Shown in the picker when the live list cannot be fetched; tool-calling chat models only.
-        fallback_models=("mistral-vibe-cli-latest", "mistral-large-4-0", "zai-glm-5-3", "deepseek-v4-1-flash-1017"),
         model_aliases={
             "vibe": "mistral-vibe-cli-latest",
             "large": "mistral-large-4-0",

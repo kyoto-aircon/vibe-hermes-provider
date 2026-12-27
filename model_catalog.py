@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -20,6 +21,9 @@ _SCHEMA_VERSION = 1
 _EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _LOCK_TIMEOUT_SECONDS = 5.0
 _LOCK_POLL_SECONDS = 0.02
+#: Hermes refuses to start an agent on a smaller window (``agent.model_metadata.MINIMUM_CONTEXT_LENGTH``).
+MINIMUM_CONTEXT_LENGTH = 64_000
+_VERSION_SUFFIX = re.compile(r"-(?:latest|\d[\d.]*)$")
 
 
 @contextlib.contextmanager
@@ -138,6 +142,46 @@ def _normalize_row(raw: Any) -> dict[str, Any] | None:
     return normalized
 
 
+def _family(model: str) -> str:
+    """``mistral-medium-3-5`` and ``mistral-medium-latest`` -> ``mistral-medium``."""
+    while (shorter := _VERSION_SUFFIX.sub("", model)) != model:
+        model = shorter
+    return model
+
+
+def picker_rows(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows a picker shows: one per model, usable by Hermes, strongest first.
+
+    Mistral lists every alias as its own model. Each group keeps its ``-latest`` id, from the
+    family most of the group's names belong to. Hidden ids stay in the store and stay valid.
+    """
+    rows = [
+        entry for entry in entries
+        if not 0 < (entry.get("max_context_length") or 0) < MINIMUM_CONTEXT_LENGTH
+    ]
+    groups: list[list[dict[str, Any]]] = []
+    placed: dict[str, list[dict[str, Any]]] = {}
+    for entry in rows:
+        group = placed.get(entry["id"])
+        if group is None:
+            group = []
+            groups.append(group)
+            for name in (entry["id"], *(entry.get("aliases") or ())):
+                placed.setdefault(name, group)
+        group.append(entry)
+
+    def best(group: list[dict[str, Any]]) -> dict[str, Any]:
+        families = [_family(entry["id"]) for entry in group]
+        return min(group, key=lambda entry: (
+            not entry["id"].endswith("-latest"), -families.count(_family(entry["id"])),
+        ))
+
+    # Stable sort: the vendor's order decides ties and rows without metadata.
+    return sorted((best(group) for group in groups), key=lambda entry: (
+        not (entry.get("capabilities") or {}).get("reasoning"), -(entry.get("max_context_length") or 0),
+    ))
+
+
 class ModelCatalogStore:
     """One JSON snapshot belonging to one Hermes profile and credential."""
 
@@ -149,6 +193,14 @@ class ModelCatalogStore:
         self._learned_efforts: dict[str, tuple[str, ...]] = {}
         self._loaded = False
         self._fetched_at = 0.0
+        self._disk_version: tuple[int, int] | None = None
+
+    def _stat(self) -> tuple[int, int] | None:
+        try:
+            stat = self.cache_path.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
 
     def _read_disk(self) -> tuple[list[dict[str, Any]], float, dict[str, tuple[str, ...]]]:
         try:
@@ -183,6 +235,8 @@ class ModelCatalogStore:
 
     def load(self) -> "ModelCatalogStore":
         with self._lock:
+            # Before the read: a write landing in between is picked up by the next lookup.
+            self._disk_version = self._stat()
             entries, fetched_at, learned = self._read_disk()
             self._entries = entries
             self._fetched_at = fetched_at
@@ -191,7 +245,8 @@ class ModelCatalogStore:
             return self
 
     def _ensure_loaded(self) -> None:
-        if not self._loaded:
+        """Read once, then again only when another process has replaced the file."""
+        if not self._loaded or (version := self._stat()) is not None and version != self._disk_version:
             self.load()
 
     def entries(self) -> list[dict[str, Any]]:
@@ -210,7 +265,10 @@ class ModelCatalogStore:
                 return self._learned_efforts[model]
             for entry in self._entries:
                 if entry["id"] == model:
-                    return _efforts(entry.get("reasoning_efforts"))
+                    levels = _efforts(entry.get("reasoning_efforts"))
+                    if levels is None and entry["capabilities"].get("reasoning") is False:
+                        return ()
+                    return levels
         return None
 
     def _write(self) -> bool:

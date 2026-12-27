@@ -51,11 +51,30 @@ class OAuthTest(unittest.TestCase):
                     vibe_oauth.clear_tokens()
                     self.assertIsNone(vibe_oauth.load_tokens())
 
+    def test_a_token_refresh_does_not_switch_the_active_provider(self):
+        writes = []
+        auth = types.ModuleType("hermes_cli.auth")
+        auth.get_provider_auth_state = lambda provider: {
+            "id_token": "old", "refresh_token": "r-1", "expires_at": time.time() - 10,
+            "token_endpoint": "https://auth.mistral.ai/token"}
+        auth._auth_file_path = lambda: "auth.json"
+        auth._save_active_provider_state = lambda provider, state: writes.append("active")
+        auth._persist_provider_state_to_store = (
+            lambda provider, state, path, *, set_active=False: writes.append((state["id_token"], set_active)))
+        cli = types.ModuleType("hermes_cli")
+        cli.auth = auth
+        with mock.patch.dict(sys.modules, {"hermes_cli": cli, "hermes_cli.auth": auth}), \
+             mock.patch.object(vibe_oauth, "refresh_tokens", return_value={"id_token": "new", "expires_in": 3600}):
+            self.assertEqual(vibe_oauth.bearer_token(), "new")
+            self.assertEqual(writes, [("new", False)])
+            vibe_oauth.save_tokens({"id_token": "signed-in"})
+        self.assertEqual(writes[-1], "active")
+
     def test_bearer_token_refreshes_when_expiring(self):
         stored = {"id_token": "old", "refresh_token": "r-1", "expires_at": time.time() - 10, "token_endpoint": "https://auth.mistral.ai/token"}
         saved: list[dict] = []
         with mock.patch.object(vibe_oauth, "load_tokens", return_value=dict(stored)), \
-             mock.patch.object(vibe_oauth, "save_tokens", side_effect=saved.append), \
+             mock.patch.object(vibe_oauth, "save_tokens", side_effect=lambda tokens, **_: saved.append(tokens)), \
              mock.patch.object(vibe_oauth, "refresh_tokens", return_value={"id_token": "new", "expires_in": 3600}) as refresh:
             self.assertEqual(vibe_oauth.bearer_token(), "new")
         refresh.assert_called_once()

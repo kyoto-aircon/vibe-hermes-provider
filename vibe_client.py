@@ -513,6 +513,9 @@ class VibeClient:
                 if exc.code == 400 and attempt == 1:
                     supported = parse_supported_efforts(body)
                     model = str(payload.get("model") or "")
+                    if "reasoning_effort is not enabled" in body and payload.pop("reasoning_effort", None):
+                        self._remember_efforts(model, ())
+                        continue
                     if supported and model:
                         self._remember_efforts(model, supported)
                         current = payload.get("reasoning_effort")

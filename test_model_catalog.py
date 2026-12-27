@@ -14,7 +14,7 @@ from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from model_catalog import ModelCatalogStore  # noqa: E402
+from model_catalog import ModelCatalogStore, picker_rows  # noqa: E402
 
 
 def row(model_id: str, **extra):
@@ -58,6 +58,15 @@ class ModelCatalogStoreTest(unittest.TestCase):
         self.assertEqual(store.ids(), ["alpha"])
         self.assertEqual(store.entries()[0]["id"], "alpha")
         self.assertTrue(store.entries()[0]["capabilities"]["vision"])
+
+    def test_a_loaded_store_sees_another_process_refresh(self):
+        reader = self.store().load()
+        self.assertEqual(reader.ids(), [])
+        self.store().replace([row("alpha")])
+        self.assertEqual(reader.ids(), ["alpha"])
+        self.store().replace([row("alpha", reasoning_efforts=["high"]), row("beta")])
+        self.assertEqual(reader.efforts("alpha"), ("high",))
+        self.assertEqual(reader.ids(), ["alpha", "beta"])
 
     def test_another_credential_cannot_read_or_overwrite_the_cache(self):
         self.store("credential-a").replace([row("alpha")])
@@ -282,6 +291,52 @@ class ModelCatalogStoreTest(unittest.TestCase):
         loaded = self.store().load()
         self.assertTrue(loaded.entries()[0]["seeded_from_core"])
         self.assertEqual(loaded._fetched_at, 1234.5)
+
+
+class PickerRowsTest(unittest.TestCase):
+    @staticmethod
+    def group(*ids, **extra):
+        return [row(i, aliases=[o for o in ids if o != i], **extra) for i in ids]
+
+    def shown(self, rows):
+        return [entry["id"] for entry in picker_rows(rows)]
+
+    def test_alias_groups_collapse_to_the_family_latest(self):
+        cases = {
+            "codestral-latest": ("codestral-2508", "codestral-latest", "mistral-code-latest", "mistral-code-fim-latest"),
+            "zai-glm-latest": ("zai-glm-5-3", "zai-glm-5", "zai-glm-latest", "glm-5-latest", "glm-5-latest-short"),
+            "mistral-5-flash": ("mistral-5-flash", "mistral-5-0-flash"),
+            "mistral-medium-latest": ("mistral-medium-latest", "mistral-medium", "mistral-medium-3-5",
+                                      "mistral-medium-2604", "mistral-vibe-cli-latest", "magistral-medium-latest"),
+            "mistral-small-latest": ("mistral-small-2603", "mistral-small-latest", "mistral-vibe-cli-fast",
+                                     "magistral-small-latest"),
+        }
+        for expected, ids in cases.items():
+            with self.subTest(expected=expected):
+                self.assertEqual(self.shown(self.group(*ids)), [expected])
+
+    def test_models_too_small_for_hermes_are_hidden(self):
+        rows = [row("tiny", max_context_length=32_768), row("ok", max_context_length=64_000), row("unknown")]
+        self.assertEqual(sorted(self.shown(rows)), ["ok", "unknown"])
+
+    def test_reasoning_and_larger_context_lead(self):
+        reasoning = {"completion_chat": True, "reasoning": True}
+        rows = [row("code", max_context_length=256_000),
+                row("medium", max_context_length=262_144, capabilities=reasoning),
+                row("large", max_context_length=1_048_576, capabilities=reasoning)]
+        self.assertEqual(self.shown(rows), ["large", "medium", "code"])
+
+    def test_rows_without_metadata_keep_vendor_order(self):
+        self.assertEqual(self.shown([row("b"), row("a"), row("c")]), ["b", "a", "c"])
+
+
+class DeclaredNonReasoningTest(unittest.TestCase):
+    def test_a_model_declared_without_reasoning_has_no_levels(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = ModelCatalogStore(pathlib.Path(home) / "m.json", "a")
+            store.replace([row("code", capabilities={"completion_chat": True, "reasoning": False}), row("silent")])
+            self.assertEqual(store.efforts("code"), ())
+            self.assertIsNone(store.efforts("silent"))
 
 
 if __name__ == "__main__":

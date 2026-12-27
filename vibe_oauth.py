@@ -244,12 +244,19 @@ def load_tokens() -> dict[str, Any] | None:
     return _read_fallback()
 
 
-def save_tokens(tokens: dict[str, Any]) -> None:
-    """Store the sign-in in Hermes' auth store when available, else the plugin data file."""
-    try:
-        from hermes_cli.auth import _save_active_provider_state
+def save_tokens(tokens: dict[str, Any], *, activate: bool = True) -> None:
+    """Store the sign-in in Hermes' auth store when available, else the plugin data file.
 
-        _save_active_provider_state(PROVIDER_ID, tokens)
+    ``activate=False`` for a background refresh: it renews a credential, it is not the user
+    choosing this provider.
+    """
+    try:
+        from hermes_cli import auth
+
+        if activate:
+            auth._save_active_provider_state(PROVIDER_ID, tokens)
+        else:
+            auth._persist_provider_state_to_store(PROVIDER_ID, tokens, auth._auth_file_path(), set_active=False)
         return
     except Exception:
         pass
@@ -315,7 +322,7 @@ def bearer_token(*, force_refresh: bool = False) -> str:
                     merged = _tokens_from_response(refreshed, token_endpoint=endpoint)
                     if not merged["refresh_token"]:
                         merged["refresh_token"] = refresh
-                    save_tokens(merged)
+                    save_tokens(merged, activate=False)
                     tokens = merged
             except Exception:
                 pass

@@ -112,6 +112,15 @@ class CatalogSeamTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = pathlib.Path(self.temp.name)
+        # With Hermes importable, sign-out tests would otherwise delete the developer's real key.
+        for isolation in (
+            mock.patch.dict(sys.modules, {name: None for name in (
+                "hermes_cli", "hermes_cli.auth", "hermes_cli.config", "hermes_cli.models",
+                "agent.credential_pool", "hermes_constants")}),
+            mock.patch.dict("os.environ", {"HERMES_HOME": self.temp.name, "MISTRAL_API_KEY": "", "VIBE_API_KEY": ""}),
+        ):
+            isolation.start()
+            self.addCleanup(isolation.stop)
         self.cache_path = self.home / "cache" / "vibe" / "models-test.json"
         self.unpatched_catalog_scope = self.plugin._catalog_scope
         for name, value in (
@@ -189,7 +198,7 @@ class CatalogSeamTest(unittest.TestCase):
     def test_no_fallback_ids_are_merged_into_a_successful_live_result(self):
         with self._direct(("new-model",)):
             self.assertEqual(self.profile.picker_catalog(True), ["new-model"])
-        for model_id in self.profile.fallback_models:
+        for model_id in self.plugin._STATIC_FALLBACK_MODELS:
             self.assertNotIn(model_id, self.profile.picker_catalog(False))
 
     def test_invalidate_clears_memory_but_not_disk(self):
@@ -699,6 +708,65 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertEqual(row["id"], "zai-glm-5-3")
         self.assertEqual(row["label"], "Zai Glm 5 3")
 
+    # ── parity with native providers ──────────────────────────────────────
+
+    def _cache(self, rows):
+        from model_catalog import ModelCatalogStore
+        self.assertTrue(ModelCatalogStore(*self.plugin._catalog_scope()).replace(rows))
+        self.plugin.invalidate_catalog_cache()
+
+    def test_core_fallback_floor_is_the_cached_account_catalog(self):
+        # Core serves this floor whenever auth.json changes; it must not shrink to four ids.
+        self.assertEqual(self.profile.fallback_models, self.plugin._STATIC_FALLBACK_MODELS)
+        self._cache(self._rows(("alpha", "beta", "gamma", "delta", "epsilon")))
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.fallback_models, ("alpha", "beta", "gamma", "delta", "epsilon"))
+        factory.assert_not_called()
+
+    def test_picker_and_setup_show_one_row_per_model(self):
+        rows = self._rows(("mistral-large-4-0", "mistral-large-latest", "solo"))
+        rows[0]["aliases"] = ["mistral-large-latest"]
+        rows[1]["aliases"] = ["mistral-large-4-0"]
+        self._cache(rows)
+        self.assertEqual(self.profile.picker_catalog(False), ["mistral-large-latest", "solo"])
+        self.assertEqual([row["id"] for row in self.profile.discover_models()], ["mistral-large-latest", "solo"])
+
+    def test_capabilities_cover_hidden_aliases_too(self):
+        rows = self._rows(("big-1", "big-latest"))
+        for row in rows:
+            row.update(max_context_length=1_048_576, reasoning_efforts=["low", "high"],
+                       capabilities={"completion_chat": True, "reasoning": True, "vision": True, "function_calling": True})
+        rows[0]["aliases"], rows[1]["aliases"] = ["big-latest"], ["big-1"]
+        self._cache(rows)
+        expected = {"context_window": 1_048_576, "supports_reasoning": True, "supports_vision": True, "supports_tools": True}
+        self.assertIsInstance(self.profile.model_capabilities, dict)
+        self.assertEqual(self.profile.model_capabilities["big-1"], expected)
+        self.assertEqual(self.profile.model_capabilities["big-latest"], expected)
+        self.assertEqual(self.profile.get_model_context_length("big-1"), 1_048_576)
+        self.assertIsNone(self.profile.get_model_context_length("unknown"))
+
+    def test_the_picked_effort_reaches_the_request(self):
+        rows = self._rows(("alpha", "plain"))
+        rows[0]["reasoning_efforts"] = ["low", "high", "max"]
+        rows[1]["capabilities"] = {"completion_chat": True, "reasoning": False}
+        self._cache(rows)
+        extras = self.profile.build_api_kwargs_extras
+        def sent(model, config):
+            return extras(reasoning_config=config, model=model, supports_reasoning=False)
+        self.assertEqual(sent("alpha", {"enabled": True, "effort": "high"}), ({}, {"reasoning_effort": "high"}))
+        self.assertEqual(sent("alpha", {"enabled": True, "effort": "medium"}), ({}, {"reasoning_effort": "low"}))
+        self.assertEqual(sent("alpha", {"enabled": False}), ({}, {"reasoning_effort": "low"}))
+        self.assertEqual(sent("unknown", {"enabled": True, "effort": "high"}), ({}, {"reasoning_effort": "high"}))
+        self.assertEqual(sent("alpha", None), ({}, {}))
+        self.assertEqual(sent("alpha", {"enabled": True}), ({}, {}))
+        self.assertEqual(sent("plain", {"enabled": True, "effort": "high"}), ({}, {}))
+
+    def test_cache_home_follows_the_profile_core_is_bound_to(self):
+        constants = types.ModuleType("hermes_constants")
+        constants.get_hermes_home = lambda: self.home / "profiles" / "work"
+        with mock.patch.dict(sys.modules, {"hermes_constants": constants}):
+            self.assertEqual(_load_plugin()[0]._hermes_home_dir(), self.home / "profiles" / "work")
+
     def test_accounts_card_is_declared_for_the_desktop_providers_page(self):
         card = self.profile.account_card
         self.assertEqual(card["flow"], "pkce")
@@ -727,6 +795,13 @@ class CatalogSeamTest(unittest.TestCase):
             started["on_complete"]({"api_key": "vibe-key"})
         save.assert_called_once_with("vibe-key")
         self.assertIs(started["session"], session_cls.return_value)
+
+    def test_signing_in_loads_the_catalog_before_the_first_picker_open(self):
+        with self._direct(("alpha", "beta")), mock.patch.object(self.plugin._oauth, "save_console_key"):
+            self.plugin._save_console_key({"api_key": "vibe-key"})
+        with mock.patch.object(self.plugin._client, "VibeClient") as factory:
+            self.assertEqual(self.profile.fallback_models, ("alpha", "beta"))
+        factory.assert_not_called()
 
     def test_console_login_stores_the_key_and_prints_who(self):
         with mock.patch.object(self.plugin._oauth, "console_login",

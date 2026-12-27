@@ -157,6 +157,16 @@ notes. Cache files contain only a hashed credential identity and non-secret mode
 metadata, never the credential itself. OIDC token rotation keeps the same cache when
 issuer and subject are unchanged; different accounts and malformed tokens remain isolated.
 
+Mistral lists every alias as a separate model (Mistral Medium alone has nine ids). The
+picker shows one row per model, preferring its `-latest` id, with reasoning models and
+larger context windows first. Every other id still works when typed or set in config.
+Models with less than 64k context are left out because Hermes will not start on them.
+
+Core shows a provider's `fallback_models` whenever its own cache is cold, which any
+provider's token refresh causes. Here that list is the saved account catalog, so the
+picker does not shrink. The same catalog gives core each model's context window, vision,
+tool and reasoning support.
+
 Short aliases work in `/model`: `vibe`, `large`, `glm`, `glm-flash`, `deepseek`.
 
 ### Reasoning effort
@@ -171,6 +181,10 @@ model capabilities or perform network I/O beyond the model request itself.
 unknown (`None`), no reasoning parameter (`()`), or known levels. An explicit empty
 result omits `reasoning_effort` from the outgoing request; an unknown result preserves
 the requested value for the existing pass-through/retry behavior.
+
+The effort picked in Hermes is sent on every request, at a level the model accepts. Models
+without reasoning get no `reasoning_effort` and no Thinking control. With no effort set,
+Mistral's own default applies.
 
 **Desktop limitation:** this Hermes version's Thinking menu reads core's declared
 per-model `reasoning_efforts`, not the plugin's `supported_reasoning_efforts` hook.
