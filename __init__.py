@@ -623,6 +623,12 @@ class VibeProfile(ProviderProfile):
                                ("function_calling", "supports_tools")):
                 if ours in entry["capabilities"]:
                     fields[core] = entry["capabilities"][ours]
+            # The key core's config uses for a model's levels; [] means Mistral refuses the field.
+            levels = entry.get("reasoning_efforts")
+            if levels:
+                fields["reasoning_efforts"] = list(levels)
+            elif levels is not None:
+                fields["supports_reasoning"] = False
             if fields:
                 declared[entry["id"]] = fields
         return declared

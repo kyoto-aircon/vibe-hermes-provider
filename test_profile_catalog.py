@@ -738,12 +738,49 @@ class CatalogSeamTest(unittest.TestCase):
                        capabilities={"completion_chat": True, "reasoning": True, "vision": True, "function_calling": True})
         rows[0]["aliases"], rows[1]["aliases"] = ["big-latest"], ["big-1"]
         self._cache(rows)
-        expected = {"context_window": 1_048_576, "supports_reasoning": True, "supports_vision": True, "supports_tools": True}
+        expected = {"context_window": 1_048_576, "supports_reasoning": True, "supports_vision": True,
+                    "supports_tools": True, "reasoning_efforts": ["low", "high"]}
         self.assertIsInstance(self.profile.model_capabilities, dict)
         self.assertEqual(self.profile.model_capabilities["big-1"], expected)
         self.assertEqual(self.profile.model_capabilities["big-latest"], expected)
         self.assertEqual(self.profile.get_model_context_length("big-1"), 1_048_576)
         self.assertIsNone(self.profile.get_model_context_length("unknown"))
+
+    def test_each_model_declares_its_own_levels_to_core(self):
+        rows = self._rows(("flash", "medium", "rejects", "unknown", "plain"))
+        rows[0].update(capabilities={"reasoning": True}, reasoning_efforts=["low", "high", "max"])
+        rows[1].update(capabilities={"reasoning": True}, reasoning_efforts=["none", "high"])
+        rows[2].update(capabilities={"reasoning": True}, reasoning_efforts=[])
+        rows[3].update(capabilities={"reasoning": True})
+        rows[4].update(capabilities={"reasoning": False})
+        self._cache(rows)
+        declared = self.profile.model_capabilities
+        self.assertEqual(declared["flash"]["reasoning_efforts"], ["low", "high", "max"])
+        self.assertEqual(declared["medium"]["reasoning_efforts"], ["none", "high"])
+        # Mistral refused the field for this one, whatever its catalog row says.
+        self.assertEqual(declared["rejects"], {"supports_reasoning": False})
+        self.assertEqual(declared["unknown"], {"supports_reasoning": True})
+        self.assertEqual(declared["plain"], {"supports_reasoning": False})
+
+    def test_every_level_maps_to_one_the_model_accepts(self):
+        ladder = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        expected = {
+            ("low", "high", "max"): ("low", "low", "low", "low", "high", "high", "max"),
+            ("low", "medium", "high"): ("low", "low", "low", "medium", "high", "high", "high"),
+            ("none", "high"): ("none", "high", "high", "high", "high", "high", "high"),
+            ("none", "low", "high", "xhigh", "max"): ("none", "low", "low", "low", "high", "xhigh", "max"),
+        }
+        rows = self._rows(tuple(f"m{i}" for i in range(len(expected))))
+        for row, levels in zip(rows, expected):
+            row["reasoning_efforts"] = list(levels)
+        self._cache(rows)
+        for row, sent in zip(rows, expected.values()):
+            for asked, wire in zip(ladder, sent):
+                with self.subTest(levels=row["reasoning_efforts"], asked=asked):
+                    config = {"enabled": asked != "none", "effort": asked}
+                    self.assertEqual(
+                        self.profile.build_api_kwargs_extras(reasoning_config=config, model=row["id"]),
+                        ({}, {"reasoning_effort": wire}))
 
     def test_the_picked_effort_reaches_the_request(self):
         rows = self._rows(("alpha", "plain"))

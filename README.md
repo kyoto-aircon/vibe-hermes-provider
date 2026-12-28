@@ -186,11 +186,15 @@ The effort picked in Hermes is sent on every request, at a level the model accep
 without reasoning get no `reasoning_effort` and no Thinking control. With no effort set,
 Mistral's own default applies.
 
-**Desktop limitation:** this Hermes version's Thinking menu reads core's declared
-per-model `reasoning_efforts`, not the plugin's `supported_reasoning_efforts` hook.
-The plugin therefore clamps outgoing requests correctly but cannot dynamically populate
-that menu. Exposing cached declarations there needs a core change to apply the profile
-lookup when building Desktop capabilities; no core monkeypatch is used here.
+**Menus:** `hermes model` offers only the levels the chosen model accepts. The Desktop
+Thinking menu and `/reasoning` still list every level, because core does not yet read levels
+from a provider plugin. This plugin publishes them as `model_capabilities[model]["reasoning_efforts"]`,
+the field [hermes-agent#169005](https://github.com/NousResearch/hermes-agent/pull/169005)
+reads, so both menus should narrow without a plugin update if that PR is merged as proposed.
+
+Do not declare the levels under `providers.vibe` in `config.yaml` to get there sooner: with a
+`base_url` that entry replaces this provider with a plain custom endpoint, without the Vibe
+client, headers or attribution.
 
 ## How it compares
 
@@ -297,11 +301,10 @@ billing check above after a reset.
 
 ## Roadmap
 
-- Thinking menu that lists only the levels each model supports. Needs a Hermes core
-  change: `explicit_route_efforts` (`agent/reasoning_effort.py`), which feeds both the
-  Desktop menu and `/reasoning`, should fall back to the profile's
-  `supported_reasoning_efforts`. The plugin already provides that data. Until then the
-  menu shows every level and the plugin adjusts the pick to one the model accepts.
+- Desktop Thinking menu and `/reasoning` that list only the levels each model supports. The
+  plugin side is done; waiting on
+  [hermes-agent#169005](https://github.com/NousResearch/hermes-agent/pull/169005). Until then
+  the menus show every level and the plugin adjusts the pick to one the model accepts.
 - Headless `vibe -p` as a third mode (for when the direct call is rejected).
 - Multiple Vibe accounts in the pool with rotation (the pool already stores the console
   key; selection is still first-entry).
