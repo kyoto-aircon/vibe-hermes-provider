@@ -579,18 +579,54 @@ def _fallback_api_key(client: Any) -> str:
     return os.getenv(env_name, "").strip()
 
 
+def _is_budget_error(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if value.get("type") == "billing_vibe_budget_exhausted":
+        return True
+    code = str(value.get("code") or "").strip()
+    if code in ("3304", "2304"):
+        return True
+    message = str(value.get("message") or "").lower()
+    if "included vibe usage is used up" in message or "vibe usage is used up" in message:
+        return True
+    return False
+
+
 def _budget_exhausted(client: Any, body: str) -> bool:
     checker = _client_attr(client, "_is_vibe_budget_exhausted")
     if callable(checker):
         try:
-            return bool(checker(body))
+            if bool(checker(body)):
+                return True
         except Exception:
             pass
     try:
         parsed = json.loads(body)
     except Exception:
         return False
-    return isinstance(parsed, dict) and parsed.get("type") == "billing_vibe_budget_exhausted"
+    if not isinstance(parsed, dict):
+        return False
+    return _is_budget_error(parsed) or _is_budget_error(parsed.get("error"))
+
+
+def _is_native_key(client: Any, settings: dict[str, Any], key: str) -> bool:
+    """Whether ``key`` is a Vibe credential (so Vibe attribution applies)."""
+    getter = _client_attr(client, "vibe_native_key")
+    if not callable(getter):
+        return True
+    try:
+        native = getter(settings)
+    except TypeError:
+        try:
+            native = getter()
+        except Exception:
+            return True
+    except Exception:
+        return True
+    if not isinstance(native, str) or not native.strip():
+        return False
+    return native.strip() == key
 
 
 def _base_url(client: Any) -> str:
@@ -813,7 +849,11 @@ class VibeImageGenProvider(ImageGenProvider):
             return fail(exc.message, "invalid_input")
 
         base_url = _base_url(self._client)
-        metadata = _attribution_metadata(self._client, self._session_id)
+        metadata = (
+            _attribution_metadata(self._client, self._session_id)
+            if _is_native_key(self._client, settings, key)
+            else None
+        )
         payload = build_conversation_payload(
             prompt_text,
             aspect,
@@ -829,8 +869,12 @@ class VibeImageGenProvider(ImageGenProvider):
             if not fallback:
                 return fail(exc.message, exc.error_type)
             key = fallback
+            # Vibe's attribution metadata routes requests to the Vibe allowance,
+            # even with the pay-as-you-go key; drop it on the fallback attempt.
+            retry_payload = dict(payload)
+            retry_payload.pop("metadata", None)
             try:
-                result = self._post_conversation(base_url, payload, key)
+                result = self._post_conversation(base_url, retry_payload, key)
             except _ImageGenError as retry_exc:
                 return fail(retry_exc.message, retry_exc.error_type)
 

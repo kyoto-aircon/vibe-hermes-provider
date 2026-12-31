@@ -640,6 +640,8 @@ class VibeImageGenTests(unittest.TestCase):
         self.assertEqual(len(posts), 2)
         self.assertEqual(posts[0]["headers"]["authorization"], "Bearer vibe-key")
         self.assertEqual(posts[1]["headers"]["authorization"], "Bearer api-key")
+        self.assertIn("metadata", json.loads(posts[0]["body"]))
+        self.assertNotIn("metadata", json.loads(posts[1]["body"]))
 
         self.server.httpd.records.clear()
         self._client(key="vibe-key", env_allowed=False)
@@ -651,6 +653,61 @@ class VibeImageGenTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error_type"], "provider_error")
         self.assertEqual(len([r for r in self.server.httpd.records if r["method"] == "POST"]), 1)
+
+    def test_conversations_budget_402_shape_retries_without_metadata(self):
+        self._client(key="vibe-key", env_allowed=True)
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "api-key"}):
+            def respond(record):
+                if record["method"] == "POST":
+                    if record["headers"].get("authorization") == "Bearer vibe-key":
+                        return _json_response(
+                            {
+                                "object": "Error",
+                                "message": (
+                                    "Your plan's monthly included Vibe usage is used up - "
+                                    "resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going."
+                                ),
+                                "type": "invalid_request_error",
+                                "code": 3304,
+                            },
+                            402,
+                        )
+                    return _json_response(_conversation_response())
+                return 200, {"Content-Type": "image/png"}, PNG_BYTES
+
+            self.server.set_responder(respond)
+            result = self.provider.generate("cat")
+        self.assertTrue(result["success"])
+        posts = [r for r in self.server.httpd.records if r["method"] == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0]["headers"]["authorization"], "Bearer vibe-key")
+        self.assertEqual(posts[1]["headers"]["authorization"], "Bearer api-key")
+        self.assertIn("metadata", json.loads(posts[0]["body"]))
+        self.assertNotIn("metadata", json.loads(posts[1]["body"]))
+
+    def test_non_budget_402_does_not_retry(self):
+        self._client(key="vibe-key", env_allowed=True)
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "api-key"}):
+            self.server.set_responder(
+                lambda record: _json_response(
+                    {"object": "Error", "message": "unrelated payment error", "type": "payment_error", "code": 9999},
+                    402,
+                )
+            )
+            result = self.provider.generate("cat")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "provider_error")
+        self.assertEqual(len([r for r in self.server.httpd.records if r["method"] == "POST"]), 1)
+
+    def test_non_native_api_key_omits_vibe_metadata(self):
+        self._client(key="api-key", native_key="")
+        self._success_responder()
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "api-key"}):
+            result = self.provider.generate("cat")
+        self.assertTrue(result["success"])
+        post = [r for r in self.server.httpd.records if r["method"] == "POST"][0]
+        self.assertEqual(post["headers"]["authorization"], "Bearer api-key")
+        self.assertNotIn("metadata", json.loads(post["body"]))
 
 
 if __name__ == "__main__":
