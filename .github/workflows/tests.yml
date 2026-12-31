@@ -19,4 +19,4 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Unit tests (stdlib only, no Hermes, no Vibe, no network)
-        run: python -m unittest test_vibe_binary test_model_catalog test_profile_catalog test_vibe_client test_vibe_oauth
+        run: python -m unittest test_vibe_binary test_model_catalog test_profile_catalog test_vibe_client test_vibe_oauth test_vibe_image_gen

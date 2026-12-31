@@ -50,6 +50,18 @@ git clone https://github.com/kyoto-aircon/vibe-hermes-provider \
 
 On Windows `$HOME/.hermes` is `%LOCALAPPDATA%\hermes`.
 
+The plugin is `kind: backend` so it can register both the model profile and the
+`image_generate` provider. User backends are not default-on: after a manual clone
+or if you are updating an existing install, make sure it is enabled:
+
+```sh
+hermes plugins enable hermes-vibe
+```
+
+The isolated host mode (`plugins.isolation: host`) proxies backend plugins across a
+process boundary, which loses the in-process model-provider registration. The default
+`in_process` isolation keeps both providers in one plugin.
+
 ## Credential — Hermes-local
 
 The plugin holds its own credential and never reads Vibe's keyring or `~/.vibe`. In
@@ -143,6 +155,53 @@ hermes -z 'Reply with OK.' --provider vibe
 
 Provider id: `vibe`. Aliases kept so older commands keep working: `vibe-acp`,
 `mistral-vibe`, `mistral-vibe-stock`, `vibe-stock`.
+
+## Image generation
+
+The same `hermes-vibe` plugin also registers an image-generation backend for Hermes'
+`image_generate` tool, provider id `vibe` (display name **Mistral Vibe**). There is no
+separate plugin or second install. Mistral has no standalone image endpoint, so the
+provider sends a one-shot Conversations request with Mistral's built-in
+`image_generation` tool, downloads the returned file ids from the Files API, and saves
+them through Hermes' generated-image cache.
+
+Enable it in Hermes:
+
+```sh
+hermes config set image_gen.provider vibe
+# or: hermes tools -> Image Generation -> Mistral Vibe
+```
+
+It reuses the plugin's existing credential chain above (the same Vibe console key,
+`VIBE_API_KEY`, OIDC token, and `MISTRAL_API_KEY` only when `env_key_fallback` is on).
+The budget-exhausted 402 retry with `MISTRAL_API_KEY` applies here too. No second key
+is needed.
+
+Model selection, in order: `image_gen.vibe.model`, the `VIBE_IMAGE_MODEL` environment
+variable, an explicit model if it is `mistral-medium-latest`, `image_gen.model` if it
+names `mistral-medium-latest`, otherwise the default `mistral-medium-latest`.
+`image_gen.vibe.model` and `VIBE_IMAGE_MODEL` are passed through verbatim to the
+Conversations API, so any tool-capable Mistral model works.
+
+Capabilities and limits:
+
+- Text-to-image and image editing/reference input using up to 4 source images (local
+  paths, `http(s)` URLs, or base64 data URLs; source URLs are fetched without Mistral
+  credentials).
+- Aspect ratio (`landscape`, `square`, `portrait`) is expressed as an orientation
+  instruction in the prompt. Mistral's tool has no size/aspect parameter, so this is
+  best-effort, not a guarantee of pixel dimensions.
+- Generated files come from Mistral's third-party image provider and may carry its own
+  AI marking. Daily generation limits depend on your Mistral plan.
+- Images are saved under `$HERMES_HOME/cache/generated/images/` (`%LOCALAPPDATA%\hermes\cache\generated\images` on Windows).
+- The provider is proxied by the host in `plugins.isolation: host`, but the model
+  profile registration relies on in-process import; stick with the default
+  `in_process` if you use both.
+
+Manual live smoke test (not run in CI): with a test credential and temporary
+`HERMES_HOME`, set `image_gen.provider: vibe` and ask Hermes to generate a simple image,
+then check that a file appeared in the cache path and that the result reports
+`provider: vibe`. Also try one edit with a local reference image.
 
 ## Which models you can pick
 
@@ -257,7 +316,13 @@ python -m unittest discover -p 'test_*.py'
 ```
 
 All suites are standard-library only, so they run without Hermes, without Vibe and
-without network. Provider wiring is also covered by Hermes' own gate:
+without network. The image-generation suite can also be run alone:
+
+```sh
+python -m unittest test_vibe_image_gen -v
+```
+
+Provider wiring is also covered by Hermes' own gate:
 
 ```sh
 hermes plugins validate .

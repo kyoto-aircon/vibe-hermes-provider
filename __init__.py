@@ -714,3 +714,9 @@ register_provider(
         login_args=("--setup",),
     )
 )
+
+
+def register(ctx: Any) -> None:
+    """Register the image-generation backend alongside the model profile."""
+    image_gen = _load_sibling("vibe_image_gen")
+    ctx.register_image_gen_provider(image_gen.VibeImageGenProvider(_client))

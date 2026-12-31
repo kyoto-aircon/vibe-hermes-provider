@@ -1,10 +1,11 @@
 name: hermes-vibe
 label: Mistral Vibe Provider
-kind: model-provider
-version: "0.6.0"
+kind: backend
+version: "0.7.0"
 description: >-
   Mistral Vibe for Hermes Agent: Mistral's API with Vibe's credential and
-  attribution, so Hermes keeps its loop, tools and context. Direct mode by
+  attribution, so Hermes keeps its loop, tools and context. Also provides
+  image generation through Mistral's image_generation tool. Direct mode by
   default; stock vibe-acp over ACP as a fallback.
 author: kyoto-aircon
 license: MIT
