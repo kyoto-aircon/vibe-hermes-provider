@@ -813,17 +813,27 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertTrue(callable(self.profile.disconnect_account))
 
     def test_account_status_reports_oauth_then_api_key_then_signed_out(self):
-        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value={"id_token": "i", "refresh_token": "r"}):
+        with mock.patch.object(self.plugin, "_credential_source", return_value=("Vibe OIDC sign-in (ID token)", "i")), \
+             mock.patch.object(self.plugin._oauth, "load_tokens", return_value={"id_token": "i", "refresh_token": "r"}):
             status = self.profile.account_status()
         self.assertTrue(status["logged_in"])
         self.assertEqual(status["source"], "oauth")
-        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value=None), \
-             mock.patch.object(self.plugin._client, "resolve_api_key", return_value="k"):
+        with mock.patch.object(self.plugin, "_credential_source", return_value=("MISTRAL_API_KEY environment", "k")):
             status = self.profile.account_status()
         self.assertEqual(status["source"], "api_key")
-        with mock.patch.object(self.plugin._oauth, "load_tokens", return_value=None), \
-             mock.patch.object(self.plugin._client, "resolve_api_key", return_value=""):
+        with mock.patch.object(self.plugin, "_credential_source", return_value=("", "")):
             self.assertFalse(self.profile.account_status()["logged_in"])
+
+    def test_account_status_reports_the_fallback_after_vibe_budget_exhaustion(self):
+        env = {"MISTRAL_API_KEY": "ordinary-key"}
+        with mock.patch.object(self.plugin, "_settings", return_value={"env_key_fallback": True}), \
+             mock.patch.object(self.plugin._oauth, "load_console_key", return_value="vibe-key"), \
+             mock.patch.object(self.plugin._client, "os") as os_mock, \
+             mock.patch.object(self.plugin._client, "vibe_budget_exhausted", return_value=True):
+            os_mock.getenv.side_effect = lambda name, default="": env.get(name, default)
+            status = self.profile.account_status()
+        self.assertEqual(status["source"], "api_key")
+        self.assertEqual(status["source_label"], "MISTRAL_API_KEY environment")
 
     def test_start_pkce_login_saves_the_console_key_on_complete(self):
         with mock.patch.object(self.plugin._oauth, "ConsoleLoginSession") as session_cls, \

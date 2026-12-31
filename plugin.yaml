@@ -23,9 +23,10 @@ config_schema:
     type: bool
     label: Fall back to MISTRAL_API_KEY
     description: >-
-      Allow the ordinary MISTRAL_API_KEY to be used when no Vibe credential is
-      signed in. Turn off to keep this provider off the key other tools (TTS,
-      embeddings, scripts) share — it will then only ever use a Vibe credential.
+      Allow MISTRAL_API_KEY as a fallback when no Vibe credential is available,
+      and retry with it if Mistral reports that the Vibe allowance is exhausted.
+      Turn off to keep this provider off the key other tools (TTS, embeddings,
+      scripts) share.
     default: true
   api_key:
     secret: true

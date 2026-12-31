@@ -27,6 +27,8 @@ class _Stub:
         self.body = b""
         self.sse: list[bytes] = []
         self.models: list[dict] = []
+        self.responses: list[tuple[int, bytes]] = []
+        self.request_barrier: threading.Barrier | None = None
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -39,11 +41,15 @@ class _Stub:
                 stub.requests.append(
                     {"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": json.loads(raw)}
                 )
-                if stub.status != 200:
-                    self.send_response(stub.status)
+                barrier = stub.request_barrier
+                if barrier is not None:
+                    barrier.wait(timeout=5)
+                status, body = stub.responses.pop(0) if stub.responses else (stub.status, stub.body)
+                if status != 200:
+                    self.send_response(status)
                     self.send_header("content-type", "application/json")
                     self.end_headers()
-                    self.wfile.write(stub.body)
+                    self.wfile.write(body)
                     return
                 if stub.sse:
                     self.send_response(200)
@@ -56,7 +62,7 @@ class _Stub:
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
                 self.end_headers()
-                self.wfile.write(stub.body)
+                self.wfile.write(body)
 
             def do_GET(self):  # noqa: N802
                 stub.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": None})
@@ -83,6 +89,7 @@ def _sse(obj: dict) -> bytes:
 
 class VibeClientTest(unittest.TestCase):
     def setUp(self) -> None:
+        vibe_client._EXHAUSTED_VIBE_CREDENTIALS.clear()
         self.stub = _Stub()
         self.addCleanup(self.stub.close)
 
@@ -231,6 +238,108 @@ class VibeClientTest(unittest.TestCase):
         message = self._client().chat.completions.create(model="m", messages=[]).choices[0].message
         self.assertEqual(message.content, "answer")
         self.assertEqual(message.reasoning_content, "hmm")
+
+    def test_exhausted_vibe_budget_falls_back_to_api_key_when_enabled(self):
+        exhausted = json.dumps({"type": "billing_vibe_budget_exhausted", "code": "2304"}).encode()
+        success = json.dumps({"model": "m", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()
+        self.stub.body = success
+        self.stub.sse = [
+            _sse({"model": "m", "choices": [{"delta": {"role": "assistant", "content": "ok"}}]}),
+            _sse({"model": "m", "choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            b"data: [DONE]\n\n",
+        ]
+        self.stub.responses = [(402, exhausted), (200, success)]
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "ordinary-api-key"}, clear=False):
+            client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": True})
+            chunks = list(client.chat.completions.create(model="m", messages=[], stream=True))
+            self.assertEqual("".join(chunk.choices[0].delta.content or "" for chunk in chunks), "ok")
+            self.stub.sse = []
+            client.chat.completions.create(model="m", messages=[])
+            fresh_client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": True})
+            self.assertEqual(fresh_client._key(), "ordinary-api-key")
+            fresh_client.chat.completions.create(model="m", messages=[])
+        self.assertEqual(
+            [request["headers"]["authorization"] for request in self.stub.requests],
+            ["Bearer vibe-plan-key", "Bearer ordinary-api-key", "Bearer ordinary-api-key", "Bearer ordinary-api-key"],
+        )
+
+    def test_reasoning_400_after_fallback_still_learns_and_retries(self):
+        exhausted = json.dumps({"type": "billing_vibe_budget_exhausted"}).encode()
+        unsupported = json.dumps({"message": "reasoning_effort 'high' is not supported for this model; supported values: ['low']"}).encode()
+        success = json.dumps({"model": "m", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()
+        self.stub.body = success
+        self.stub.responses = [(402, exhausted), (400, unsupported), (200, success)]
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "ordinary-api-key"}, clear=False):
+            client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": True})
+            reply = client.chat.completions.create(model="m", messages=[], reasoning_effort="high")
+        self.assertEqual(reply.choices[0].message.content, "ok")
+        self.assertEqual([row["headers"]["authorization"] for row in self.stub.requests], [
+            "Bearer vibe-plan-key", "Bearer ordinary-api-key", "Bearer ordinary-api-key",
+        ])
+        self.assertEqual([row["body"].get("reasoning_effort") for row in self.stub.requests], ["high", "high", "low"])
+
+    def test_concurrent_exhausted_vibe_requests_both_retry_with_api_key(self):
+        exhausted = json.dumps({"type": "billing_vibe_budget_exhausted"}).encode()
+        success = json.dumps({"model": "m", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()
+        self.stub.body = success
+        self.stub.responses = [(402, exhausted), (402, exhausted), (200, success), (200, success)]
+        self.stub.request_barrier = threading.Barrier(2)
+        errors = []
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "ordinary-api-key"}, clear=False):
+            client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": True})
+            def run_request():
+                try:
+                    client.chat.completions.create(model="m", messages=[])
+                except Exception as exc:  # captured so the test can report thread failures
+                    errors.append(exc)
+            workers = [threading.Thread(target=run_request) for _ in range(2)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=10)
+        self.assertFalse(any(worker.is_alive() for worker in workers), "requests did not finish")
+        self.assertEqual(errors, [])
+        auth = [row["headers"]["authorization"] for row in self.stub.requests]
+        self.assertEqual(auth.count("Bearer vibe-plan-key"), 2)
+        self.assertEqual(auth.count("Bearer ordinary-api-key"), 2)
+
+    def test_exhausted_vibe_budget_does_not_fallback_when_disabled(self):
+        self.stub.responses = [
+            (402, json.dumps({"type": "billing_vibe_budget_exhausted"}).encode()),
+            (402, json.dumps({"type": "billing_vibe_budget_exhausted"}).encode()),
+        ]
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "ordinary-api-key"}, clear=False):
+            for setting in (False, "false"):
+                client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": setting})
+                with self.assertRaises(vibe_client.VibeAPIError):
+                    client.chat.completions.create(model="m", messages=[])
+        self.assertEqual(len(self.stub.requests), 2)
+        self.assertEqual(
+            [row["headers"]["authorization"] for row in self.stub.requests],
+            ["Bearer vibe-plan-key", "Bearer vibe-plan-key"],
+        )
+
+    def test_fallback_key_exhaustion_does_not_retry_again(self):
+        exhausted = json.dumps({"type": "billing_vibe_budget_exhausted"}).encode()
+        self.stub.responses = [(402, exhausted), (402, exhausted)]
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "ordinary-api-key"}, clear=False):
+            client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": True})
+            with self.assertRaises(vibe_client.VibeAPIError):
+                client.chat.completions.create(model="m", messages=[])
+        self.assertEqual(
+            [row["headers"]["authorization"] for row in self.stub.requests],
+            ["Bearer vibe-plan-key", "Bearer ordinary-api-key"],
+        )
+
+    def test_other_402_errors_do_not_trigger_api_key_fallback(self):
+        self.stub.status = 402
+        self.stub.body = json.dumps({"type": "billing_payment_required", "code": "2304"}).encode()
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "ordinary-api-key"}, clear=False):
+            client = self._client(api_key="vibe-plan-key", settings={"env_key_fallback": True})
+            with self.assertRaises(vibe_client.VibeAPIError):
+                client.chat.completions.create(model="m", messages=[])
+        self.assertEqual(len(self.stub.requests), 1)
+        self.assertEqual(self.stub.requests[0]["headers"]["authorization"], "Bearer vibe-plan-key")
 
     def test_401_raises_auth_error_with_hint(self):
         self.stub.status = 401

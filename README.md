@@ -63,6 +63,15 @@ direct mode it does not need the Vibe CLI installed at all. Lookup order:
 4. A Vibe OIDC sign-in (ID token) stored in Hermes' auth store
 5. `MISTRAL_API_KEY` in the environment, unless `env_key_fallback` is off
 
+When `env_key_fallback` is on (the default) in **direct mode**, an explicit Mistral
+`billing_vibe_budget_exhausted` response also triggers an immediate retry of that request
+with `MISTRAL_API_KEY`. The provider process then keeps using the API key for later
+requests; after a gateway restart it tries the Vibe credential again and switches back
+only if Mistral reports the Vibe allowance is exhausted. Other
+HTTP 402 errors do not switch credentials; if the API key request fails, its error is
+returned normally. Turn the setting off to prohibit both this fallback and using
+`MISTRAL_API_KEY` as the initial credential.
+
 **Why the order matters.** The Vibe allowance is roughly 10× the API allowance, and
 `MISTRAL_API_KEY` is the ordinary Mistral API key. Hermes resolves an `api_key`
 provider from `.env` / `MISTRAL_API_KEY` and hands that key to the client, so the
@@ -90,7 +99,7 @@ the Desktop/TUI **Plugins hub**, from `hermes plugins config hermes-vibe`, and f
 | Setting | Type | Default | Notes |
 |---|---|---|---|
 | `mode` | `direct` \| `acp` | `direct` | `acp` runs the stock `vibe-acp` binary instead |
-| `env_key_fallback` | bool | `true` | allow `MISTRAL_API_KEY` as the last-resort credential |
+| `env_key_fallback` | bool | `true` | allow `MISTRAL_API_KEY` as the last-resort credential and on exhausted Vibe allowance |
 | `api_key` | secret | — | stored in `.env` as `VIBE_API_KEY` (never `config.yaml`), used after the console sign-in and before the OIDC token |
 
 The secret field is why `VIBE_API_KEY` exists: Hermes never writes secrets to

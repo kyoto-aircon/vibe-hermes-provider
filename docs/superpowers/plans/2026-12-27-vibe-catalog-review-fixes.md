@@ -158,7 +158,7 @@ Reuse `C:/Users/Spheraz/AppData/Local/hermes/cache/scratch/vibe_core_offline_rep
 
 Inspect the complete diff, confirm no unrelated files or secrets changed, update README only for verified behavior, and commit any final changes.
 
-- [ ] **Step 4: Push `main` and verify**
+- [x] **Step 4: Push `main` and verify**
 
 Fast-forward local `main` to the verified HEAD, push `HEAD:main`, and compare `git rev-parse HEAD` with `git ls-remote origin refs/heads/main`. Expected: identical SHAs. Do not update the installed plugin or restart the gateway.
 

@@ -13,12 +13,14 @@ plugin's own API key setting, a Vibe OAuth sign-in stored in Hermes' auth store,
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
 import platform
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +47,8 @@ _effort_vocab: dict[str, tuple[str, ...]] = {}
 _MAX_RETRIES = 2
 _RETRY_STATUSES = (429, 500, 502, 503, 504)
 _CATALOG_TTL_SECONDS = 60.0
+_EXHAUSTED_VIBE_CREDENTIALS: set[str] = set()
+_EXHAUSTED_VIBE_CREDENTIALS_LOCK = threading.Lock()
 
 
 def _capabilities(row: dict[str, Any]) -> dict[str, Any]:
@@ -115,6 +119,28 @@ def _retry_delay(headers: Any, attempt: int) -> float:
     if after is not None and after >= 0:
         return min(after, 30.0)
     return min(0.5 * (2 ** (attempt - 1)), 8.0)
+
+
+def _credential_fingerprint(key: str) -> str:
+    """Process-local credential identity; never retain raw credentials in fallback state."""
+    return hashlib.blake2b(key.encode("utf-8"), digest_size=16).hexdigest()
+
+
+def vibe_budget_exhausted(key: str) -> bool:
+    """Whether this process has seen this credential's Vibe allowance run out."""
+    if not key:
+        return False
+    with _EXHAUSTED_VIBE_CREDENTIALS_LOCK:
+        return _credential_fingerprint(key) in _EXHAUSTED_VIBE_CREDENTIALS
+
+
+def _is_vibe_budget_exhausted(body: str) -> bool:
+    """Match only Mistral's explicit exhausted-Vibe-allowance error."""
+    try:
+        error = json.loads(body)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return isinstance(error, dict) and error.get("type") == "billing_vibe_budget_exhausted"
 
 
 class VibeAPIError(RuntimeError):
@@ -435,9 +461,14 @@ class VibeClient:
     # ── credential / headers ──────────────────────────────────────────────
 
     def _key(self) -> str:
-        if self._api_key:
-            return self._api_key
-        key = resolve_api_key(self._settings)
+        key = self._api_key or resolve_api_key(self._settings)
+        if key and env_key_allowed(self._settings):
+            fingerprint = _credential_fingerprint(key)
+            with _EXHAUSTED_VIBE_CREDENTIALS_LOCK:
+                exhausted = fingerprint in _EXHAUSTED_VIBE_CREDENTIALS
+            fallback_key = os.getenv(ENV_KEY, "").strip() if exhausted else ""
+            if fallback_key and fallback_key != key:
+                return fallback_key
         if not key:
             raise VibeAuthError(MISSING_KEY_HINT)
         return key
@@ -448,7 +479,10 @@ class VibeClient:
     # 'api_key'" before sending a request.
     @property
     def api_key(self) -> str:
-        return self._api_key or resolve_api_key(self._settings)
+        try:
+            return self._key()
+        except VibeAuthError:
+            return ""
 
     @api_key.setter
     def api_key(self, value: str | None) -> None:
@@ -503,6 +537,21 @@ class VibeClient:
                 return urllib.request.urlopen(request, timeout=_effective_timeout(timeout, self.timeout))
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", "replace")
+                exc.close()
+                if (
+                    exc.code == 402
+                    and env_key_allowed(self._settings)
+                    and _is_vibe_budget_exhausted(body)
+                ):
+                    fallback_key = os.getenv(ENV_KEY, "").strip()
+                    authorization = request.get_header("Authorization") or ""
+                    sent_key = authorization[7:] if authorization.startswith("Bearer ") else ""
+                    if fallback_key and sent_key and fallback_key != sent_key:
+                        with _EXHAUSTED_VIBE_CREDENTIALS_LOCK:
+                            _EXHAUSTED_VIBE_CREDENTIALS.add(_credential_fingerprint(sent_key))
+                        self._api_key = fallback_key
+                        attempt = 0  # Do not spend the fallback key's 400/429/network retry budget.
+                        continue
                 if exc.code == 401:
                     raise VibeAuthError(
                         f"Mistral rejected the credential (401). {MISSING_KEY_HINT} {body[:300]}",

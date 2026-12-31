@@ -487,14 +487,22 @@ def _credential_source() -> tuple[str, str]:
     """Which credential would be used right now, and its value. Empty when signed out."""
     settings = _settings()
     if str(settings.get("api_key") or "").strip():
-        return "plugin api_key setting", str(settings["api_key"]).strip()
-    if key := _oauth.load_console_key():
-        return "Vibe API key (console sign-in)", key
-    vibe_env = str(_client.os.getenv(_client.VIBE_ENV_KEY, "") or "").strip()
-    if vibe_env:
-        return f"{_client.VIBE_ENV_KEY} (Desktop key field)", vibe_env
-    if tokens := _oauth.load_tokens():
-        return "Vibe OIDC sign-in (ID token)", str(tokens.get("id_token") or tokens.get("access_token") or "")
+        source, key = "plugin api_key setting", str(settings["api_key"]).strip()
+    elif key := _oauth.load_console_key():
+        source = "Vibe API key (console sign-in)"
+    elif vibe_env := str(_client.os.getenv(_client.VIBE_ENV_KEY, "") or "").strip():
+        source, key = f"{_client.VIBE_ENV_KEY} (Desktop key field)", vibe_env
+    elif tokens := _oauth.load_tokens():
+        source, key = "Vibe OIDC sign-in (ID token)", str(tokens.get("id_token") or tokens.get("access_token") or "")
+    else:
+        source, key = "", ""
+
+    if key and _client.env_key_allowed(settings) and _client.vibe_budget_exhausted(key):
+        fallback = str(_client.os.getenv(_client.ENV_KEY, "") or "").strip()
+        if fallback and fallback != key:
+            return f"{_client.ENV_KEY} environment", fallback
+    if key:
+        return source, key
     env = str(_client.os.getenv(_client.ENV_KEY, "") or "").strip()
     if env and _client.env_key_allowed(settings):
         return f"{_client.ENV_KEY} environment", env
@@ -503,26 +511,21 @@ def _credential_source() -> tuple[str, str]:
 
 def _account_status() -> dict[str, Any]:
     """The Accounts card's live status: console key, OAuth sign-in, API key, or signed out."""
-    if _oauth.load_console_key():
+    label, key = _credential_source()
+    if not key:
         return {
-            "logged_in": True, "source": "api_key", "source_label": "Vibe API key (console sign-in)",
+            "logged_in": False, "source": "", "source_label": "",
             "token_preview": "", "expires_at": None, "has_refresh_token": False,
         }
-    tokens = _oauth.load_tokens()
-    if tokens:
-        return {
-            "logged_in": True, "source": "oauth", "source_label": "Vibe OAuth (Hermes auth store)",
-            "token_preview": "", "expires_at": None,
-            "has_refresh_token": bool(tokens.get("refresh_token")),
-        }
-    if _client.resolve_api_key():
-        return {
-            "logged_in": True, "source": "api_key", "source_label": "Mistral API key",
-            "token_preview": "", "expires_at": None, "has_refresh_token": False,
-        }
+    is_oauth = label == "Vibe OIDC sign-in (ID token)"
+    tokens = _oauth.load_tokens() if is_oauth else {}
     return {
-        "logged_in": False, "source": "", "source_label": "",
-        "token_preview": "", "expires_at": None, "has_refresh_token": False,
+        "logged_in": True,
+        "source": "oauth" if is_oauth else "api_key",
+        "source_label": label,
+        "token_preview": "",
+        "expires_at": None,
+        "has_refresh_token": bool(tokens.get("refresh_token")) if isinstance(tokens, dict) else False,
     }
 
 
