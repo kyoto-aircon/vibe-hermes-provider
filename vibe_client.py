@@ -7,8 +7,8 @@ block captured from a real ``vibe -p`` request), and turns the SSE stream back i
 OpenAI chunks.
 
 Nothing here reads Vibe's keyring or ``~/.vibe``: the credential is Hermes-local (the
-plugin's own API key setting, a Vibe OAuth sign-in stored in Hermes' auth store, or
-``MISTRAL_API_KEY``).
+Plugin credential: a Vibe OAuth sign-in stored in Hermes' auth store, a legacy
+``VIBE_API_KEY`` in .env, or ``MISTRAL_API_KEY`` (set from Settings -> API keys).
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ from typing import Any, Iterator
 DEFAULT_BASE_URL = "https://api.mistral.ai/v1"
 DEFAULT_VIBE_VERSION = "3.2.3"
 ENV_KEY = "MISTRAL_API_KEY"
-#: Where the Desktop's secret field (``config_schema`` ``api_key``) writes the key.
+#: Legacy key from older installs (or a manual .env entry); still read before OIDC.
 VIBE_ENV_KEY = "VIBE_API_KEY"
 PLUGIN_ID = "hermes-vibe"
 MISSING_KEY_HINT = (
-    "Set your Mistral API key (hermes config set plugins.entries.hermes-vibe.settings.api_key <key>), "
+    "Set MISTRAL_API_KEY in Hermes Settings → API keys, "
     "run 'hermes auth add vibe' to sign in, or export MISTRAL_API_KEY."
 )
 
@@ -249,7 +249,7 @@ def vibe_native_key(settings: dict[str, Any] | None = None) -> str:
         console_key = ""
     if console_key:
         return console_key
-    # The Desktop's secret field writes .env, not config.yaml.
+    # Legacy .env key from older Desktop secret-field installs.
     env_key = os.getenv(VIBE_ENV_KEY, "").strip()
     if env_key:
         return env_key

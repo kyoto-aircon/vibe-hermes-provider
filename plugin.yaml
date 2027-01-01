@@ -29,10 +29,3 @@ config_schema:
       Turn off to keep this provider off the key other tools (TTS, embeddings,
       scripts) share.
     default: true
-  api_key:
-    secret: true
-    env: VIBE_API_KEY
-    label: Mistral API key
-    description: >-
-      A key stored in Hermes' .env as VIBE_API_KEY, used before any sign-in.
-      Leave empty to use the Vibe console sign-in or the OIDC sign-in instead.

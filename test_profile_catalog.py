@@ -302,8 +302,25 @@ class CatalogSeamTest(unittest.TestCase):
         self.assertIn("label: Mistral Vibe Provider", text)
         self.assertIn("choices: [direct, acp]", text)
         self.assertIn("env_key_fallback:", text)
-        self.assertIn("env: VIBE_API_KEY", text)
-        self.assertIn("secret: true", text)
+        self.assertNotIn("api_key:", text)
+        self.assertNotIn("env: VIBE_API_KEY", text)
+        self.assertNotIn("secret: true", text)
+
+    def test_desktop_settings_page_links_to_api_keys(self):
+        """The Desktop half replaces the old key field with a redirect button."""
+        import pathlib
+
+        plugin_js = (pathlib.Path(__file__).parent / "desktop" / "plugin.js").read_text(encoding="utf-8")
+        self.assertIn("from '@hermes/plugin-sdk'", plugin_js)
+        self.assertIn("jsx", plugin_js)
+        self.assertIn("id: 'hermes-vibe'", plugin_js)
+        self.assertIn("registerSettingsPage", plugin_js)
+        self.assertIn("/settings?tab=keys&key=MISTRAL_API_KEY", plugin_js)
+        self.assertIn("Open API keys", plugin_js)
+        self.assertNotIn("document", plugin_js)
+        self.assertNotIn("window", plugin_js)
+        self.assertNotIn("eval(", plugin_js)
+        self.assertNotIn("new Function", plugin_js)
 
     def test_credential_source_names_what_would_be_used(self):
         with mock.patch.object(self.plugin, "_settings", return_value={}), \

@@ -354,6 +354,8 @@ class VibeClientTest(unittest.TestCase):
             with self.assertRaises(vibe_client.VibeAuthError) as caught:
                 client.chat.completions.create(model="m", messages=[])
         self.assertIn("hermes auth add vibe", str(caught.exception))
+        self.assertIn("Settings → API keys", str(caught.exception))
+        self.assertIn("MISTRAL_API_KEY", str(caught.exception))
 
     def test_client_exposes_the_attributes_hermes_reads(self):
         client = self._client()

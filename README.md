@@ -67,13 +67,12 @@ process boundary, which loses the in-process model-provider registration. The de
 The plugin holds its own credential and never reads Vibe's keyring or `~/.vibe`. In
 direct mode it does not need the Vibe CLI installed at all. Lookup order:
 
-1. `plugins.entries.hermes-vibe.settings.api_key`
-   (`hermes config set plugins.entries.hermes-vibe.settings.api_key <key>`)
-2. **The Vibe API key** from the console sign-in — the key the Vibe CLI itself uses,
+1. Legacy `plugins.entries.hermes-vibe.settings.api_key` (older configs only)
+2. **The Vibe API key** from the console sign-in - the key the Vibe CLI itself uses,
    stored in Hermes' credential pool (`auth.json`, provider `vibe`)
-3. `VIBE_API_KEY` in `.env` — where the Desktop's secret key field writes
+3. Legacy `VIBE_API_KEY` in `.env` (older Desktop secret-field installs, still read)
 4. A Vibe OIDC sign-in (ID token) stored in Hermes' auth store
-5. `MISTRAL_API_KEY` in the environment, unless `env_key_fallback` is off
+5. `MISTRAL_API_KEY` (set from **Settings → API keys**), unless `env_key_fallback` is off
 
 When `env_key_fallback` is on (the default) in **direct mode**, an explicit Mistral
 `billing_vibe_budget_exhausted` response also triggers an immediate retry of that request
@@ -87,7 +86,7 @@ returned normally. Turn the setting off to prohibit both this fallback and using
 **Why the order matters.** The Vibe allowance is roughly 10× the API allowance, and
 `MISTRAL_API_KEY` is the ordinary Mistral API key. Hermes resolves an `api_key`
 provider from `.env` / `MISTRAL_API_KEY` and hands that key to the client, so the
-plugin drops the host's key whenever a Vibe-native credential (1–3) exists — the Vibe
+plugin drops the host's key whenever a Vibe-native credential (1-4) exists - the Vibe
 key always wins. `hermes auth status vibe` names the credential in use and its last
 four characters, so you can tell at a glance which bucket you are on.
 
@@ -104,7 +103,7 @@ there is none.
 
 ### Settings, on every surface
 
-`plugin.yaml` declares a `config_schema`, so the same three settings are editable from
+`plugin.yaml` declares a `config_schema`, so the same two settings are editable from
 the Desktop/TUI **Plugins hub**, from `hermes plugins config hermes-vibe`, and from
 `hermes config set`:
 
@@ -112,11 +111,12 @@ the Desktop/TUI **Plugins hub**, from `hermes plugins config hermes-vibe`, and f
 |---|---|---|---|
 | `mode` | `direct` \| `acp` | `direct` | `acp` runs the stock `vibe-acp` binary instead |
 | `env_key_fallback` | bool | `true` | allow `MISTRAL_API_KEY` as the last-resort credential and on exhausted Vibe allowance |
-| `api_key` | secret | — | stored in `.env` as `VIBE_API_KEY` (never `config.yaml`), used after the console sign-in and before the OIDC token |
 
-The secret field is why `VIBE_API_KEY` exists: Hermes never writes secrets to
-`config.yaml`, so the Desktop's key box lands in `.env`. It is read after the console
-sign-in's key and before the OIDC token.
+API keys are not edited in the plugin settings. The plugin's Desktop settings page has
+an **Open API keys** button that goes to **Settings → API keys**, where
+`MISTRAL_API_KEY` and every other Hermes API key are managed. Legacy
+`plugins.entries.hermes-vibe.settings.api_key` and `VIBE_API_KEY` entries from older
+installs are still read for backwards compatibility.
 
 ### Two sign-ins
 
@@ -313,8 +313,9 @@ separately.
 - **No version pin.** The `User-Agent` version is read from the installed `mistral-vibe`
   when present, else a constant.
 - **No credential writes.** The console Vibe API key lives in Hermes' credential pool
-  (`auth.json`), the OIDC tokens in Hermes' auth store, and the Desktop key field in
-  `.env` as `VIBE_API_KEY`. Nothing is written to `~/.vibe`.
+  (`auth.json`), the OIDC tokens in Hermes' auth store; `MISTRAL_API_KEY` is managed on
+  the Desktop's **Settings → API keys** page, and older `VIBE_API_KEY` entries are still
+  read. Nothing is written to `~/.vibe`.
 
 ## Tests
 
