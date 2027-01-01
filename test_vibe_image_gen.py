@@ -292,6 +292,24 @@ class VibeImageGenTests(unittest.TestCase):
 
         self.server.set_responder(respond)
 
+    def _assert_clean_error(self, result, *, error_type=None, contains=()):
+        """Every failure must be one readable paragraph whose UI context dedups."""
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["image"])
+        if error_type is not None:
+            self.assertEqual(result["error_type"], error_type)
+        error = result["error"]
+        self.assertIsInstance(error, str)
+        self.assertTrue(error)
+        self.assertEqual(result.get("context"), error)
+        self.assertNotIn("\n", error)
+        self.assertNotIn("\r", error)
+        self.assertLessEqual(len(error), 700)
+        self.assertIn(error[-1], ".!?")
+        for fragment in contains:
+            self.assertIn(fragment, error)
+        return error
+
     def test_manifest_registers_both_model_and_image_providers(self):
         self.assertEqual(self.mod.resolve_model(None, config={}, env={}), "mistral-medium-latest")
         manifest = (HERE / "plugin.yaml").read_text(encoding="utf-8")
@@ -608,10 +626,138 @@ class VibeImageGenTests(unittest.TestCase):
             self.provider, "_post_conversation", side_effect=RuntimeError("boom")
         ):
             result = self.provider.generate("cat")
-        self.assertFalse(result["success"])
-        self.assertEqual(result["error_type"], "provider_error")
-        self.assertIn("Unexpected", result["error"])
-        self.assertIn("boom", result["error"])
+        self._assert_clean_error(
+            result,
+            error_type="provider_error",
+            contains=("Unexpected", "boom", "Hermes logs"),
+        )
+
+    def test_known_http_errors_have_clear_single_paragraph_ui_copy(self):
+        self._client(key="vibe-secret-key")
+        cases = (
+            (401, {"error": {"message": "bad token"}}, "auth_error", ("Mistral rejected", "API key")),
+            (402, {"message": "unrelated payment error"}, "provider_error", ("HTTP 402", "billing")),
+            (429, {"message": "too many requests"}, "provider_error", ("rate-limited", "try again")),
+            (400, {"message": "bad model"}, "provider_error", ("rejected", "prompt")),
+            (404, {"message": "model not found"}, "provider_error", ("HTTP 404", "configured model")),
+            (500, {"message": "boom"}, "provider_error", ("HTTP 500", "Try again")),
+        )
+        for status, body, expected, fragments in cases:
+            with self.subTest(status=status):
+                self.server.httpd.records.clear()
+                self.server.set_responder(
+                    lambda record, s=status, b=body: _json_response(b, s)
+                )
+                result = self.provider.generate("cat")
+                error = self._assert_clean_error(
+                    result, error_type=expected, contains=fragments
+                )
+                self.assertIn(str(status), error)
+                self.assertNotIn("vibe-secret-key", error)
+                self.assertNotIn('{"', error)
+
+    def test_transport_empty_and_input_errors_have_clear_ui_copy(self):
+        self._client()
+        with mock.patch.object(self.mod, "_open_url", side_effect=TimeoutError("timed out")):
+            result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result,
+            error_type="timeout",
+            contains=("Mistral image generation timed out", "Check your connection"),
+        )
+
+        with mock.patch.object(self.mod, "_open_url", side_effect=OSError("connection refused")):
+            result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result,
+            error_type="connection_error",
+            contains=("connection error", "connection refused", "Check your connection"),
+        )
+
+        self._success_responder(files={"file-1": b""})
+        result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result, error_type="empty_response", contains=("0 bytes", "Try again")
+        )
+
+        self._success_responder(
+            conversation=_conversation_response((), text="I cannot generate that image.")
+        )
+        result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result,
+            error_type="empty_response",
+            contains=("did not return an image file", "I cannot generate that image."),
+        )
+
+        self._success_responder(conversation=_conversation_response((), text=""))
+        result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result,
+            error_type="empty_response",
+            contains=("did not return an image file", "rephrasing the prompt"),
+        )
+
+        result = self.provider.generate("   ")
+        self._assert_clean_error(
+            result,
+            error_type="invalid_input",
+            contains=("Prompt is required", "Describe the image"),
+        )
+        self.provider = self.mod.VibeImageGenProvider(FakeClient(key=""))
+        result = self.provider.generate("an orange cat")
+        self._assert_clean_error(
+            result,
+            error_type="auth_error",
+            contains=("No Mistral/Vibe credentials", "sign in to Vibe"),
+        )
+
+        self.server.httpd.records.clear()
+        self._client()
+        result = self.provider.generate("x", image_url="file:///nope.png")
+        self._assert_clean_error(
+            result, error_type="invalid_input", contains=("Source image file not found",)
+        )
+        self.assertEqual(self.server.httpd.records, [])
+
+    def test_download_and_save_failures_have_clear_ui_copy(self):
+        self._client(key="vibe-key")
+
+        def respond(record):
+            if record["method"] == "POST":
+                return _json_response(_conversation_response())
+            return _json_response({"message": "disk broke"}, 500)
+
+        self.server.set_responder(respond)
+        result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result,
+            error_type="provider_error",
+            contains=("HTTP 500", "file download", "disk broke"),
+        )
+
+        self._success_responder()
+        with mock.patch.object(self.mod, "save_b64_image", side_effect=OSError("disk full")):
+            result = self.provider.generate("cat")
+        self._assert_clean_error(
+            result,
+            error_type="io_error",
+            contains=("could not save", "Hermes cache", "disk full"),
+        )
+
+    def test_long_error_messages_stay_single_paragraph(self):
+        long_text = " ".join(["word"] * 400)
+        normalized = self.mod._normalize_error_message("first line\n\n" + long_text)
+        self.assertNotIn("\n", normalized)
+        self.assertLessEqual(len(normalized), 700)
+        self.assertTrue(normalized.endswith("..."))
+
+        self._client(key="vibe-key")
+        self.server.set_responder(
+            lambda record: _json_response({"message": "x" * 2000}, 500)
+        )
+        result = self.provider.generate("cat")
+        self._assert_clean_error(result, error_type="provider_error", contains=("HTTP 500",))
 
     def test_oversized_data_url_is_rejected(self):
         data_url = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode("ascii")
@@ -653,6 +799,11 @@ class VibeImageGenTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error_type"], "provider_error")
         self.assertEqual(len([r for r in self.server.httpd.records if r["method"] == "POST"]), 1)
+        self._assert_clean_error(
+            result,
+            error_type="provider_error",
+            contains=("env_key_fallback=false", "Vibe usage resets", "pay-as-you-go"),
+        )
 
     def test_conversations_budget_402_shape_retries_without_metadata(self):
         self._client(key="vibe-key", env_allowed=True)
@@ -684,6 +835,56 @@ class VibeImageGenTests(unittest.TestCase):
         self.assertEqual(posts[1]["headers"]["authorization"], "Bearer api-key")
         self.assertIn("metadata", json.loads(posts[0]["body"]))
         self.assertNotIn("metadata", json.loads(posts[1]["body"]))
+
+    def test_fallback_also_quota_exhausted_reports_clear_error(self):
+        self._client(key="vibe-key", env_allowed=True)
+        body = {
+            "object": "Error",
+            "message": (
+                "Your plan's monthly included Vibe usage is used up - "
+                "resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going."
+            ),
+            "type": "invalid_request_error",
+            "code": 3304,
+        }
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "api-key"}):
+            self.server.set_responder(lambda record: _json_response(body, 402))
+            result = self.provider.generate("cat")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "provider_error")
+        self._assert_clean_error(
+            result,
+            error_type="provider_error",
+            contains=(
+                "Both the Vibe credential and MISTRAL_API_KEY",
+                "resets 2027-01-01 00:00 UTC",
+                "pay-as-you-go",
+            ),
+        )
+        self.assertEqual(len([r for r in self.server.httpd.records if r["method"] == "POST"]), 2)
+
+    def test_quota_error_without_mistral_api_key_reports_missing_fallback(self):
+        self._client(key="vibe-key", env_allowed=True)
+        body = {
+            "object": "Error",
+            "message": "Your plan's monthly included Vibe usage is used up - resets 2027-01-01 00:00 UTC.",
+            "type": "invalid_request_error",
+            "code": 3304,
+        }
+        with mock.patch.dict("os.environ", {"MISTRAL_API_KEY": ""}):
+            self.server.set_responder(lambda record: _json_response(body, 402))
+            result = self.provider.generate("cat")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "provider_error")
+        self._assert_clean_error(
+            result,
+            error_type="provider_error",
+            contains=(
+                "MISTRAL_API_KEY is not set",
+                "Image generation will keep failing until the Vibe usage resets",
+            ),
+        )
+        self.assertEqual(len([r for r in self.server.httpd.records if r["method"] == "POST"]), 1)
 
     def test_non_budget_402_does_not_retry(self):
         self._client(key="vibe-key", env_allowed=True)

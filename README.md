@@ -177,6 +177,13 @@ It reuses the plugin's existing credential chain above (the same Vibe console ke
 The budget-exhausted 402 retry with `MISTRAL_API_KEY` applies here too. No second key
 is needed.
 
+Provider failures (quota/billing, rejected credentials, rate limits, timeouts, empty
+responses, bad reference images, download/save errors) return one concise actionable
+paragraph and a matching `context` field, so Hermes Desktop shows a readable error row
+instead of appending the raw result fields. Quota errors say whether `MISTRAL_API_KEY`
+fallback was disabled, missing, identical, or also exhausted, and include the reset
+window from Mistral's error.
+
 Model selection, in order: `image_gen.vibe.model`, the `VIBE_IMAGE_MODEL` environment
 variable, an explicit model if it is `mistral-medium-latest`, `image_gen.model` if it
 names `mistral-medium-latest`, otherwise the default `mistral-medium-latest`.

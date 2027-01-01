@@ -90,12 +90,85 @@ def _truncate(text: str, limit: int = 500) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+_ERROR_UI_MAX_CHARS = 680
+
+
+def _normalize_error_message(message: Any, limit: int = _ERROR_UI_MAX_CHARS) -> str:
+    """One concise paragraph that survives the desktop tool row unclipped.
+
+    The desktop error row clips at 700 chars / 12 lines; staying below that
+    keeps the visible summary identical to the text Hermes carries in the
+    result, so the raw result-field block is not rendered beneath it.
+    """
+    text = " ".join(str(message or "").split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text
+
+
+def _limit_label(max_bytes: int) -> str:
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)} MB"
+    if max_bytes >= 1024 and max_bytes % 1024 == 0:
+        return f"{max_bytes // 1024} KB"
+    return f"{max_bytes} bytes"
+
+
+def _http_error_copy(status: int, detail: str, *, resource: str) -> tuple[str, str]:
+    detail = _truncate(detail or "no error details were returned", 300).rstrip(".")
+    if status in (401, 403):
+        return (
+            f"Mistral rejected the Vibe/Mistral credential while handling the {resource} "
+            f"(HTTP {status}): {detail}. Check the API key or sign in again with "
+            "`hermes auth add vibe`.",
+            "auth_error",
+        )
+    if status == 402:
+        return (
+            f"Mistral could not charge for the {resource} (HTTP 402): {detail}. "
+            "Check your Mistral billing or top up your plan.",
+            "provider_error",
+        )
+    if status == 429:
+        return (
+            f"Mistral rate-limited the {resource} (HTTP 429): {detail}. "
+            "Wait a moment and try again.",
+            "provider_error",
+        )
+    if status in (400, 422):
+        return (
+            f"Mistral rejected the {resource} (HTTP {status}): {detail}. "
+            "Check the prompt and model, then try again.",
+            "provider_error",
+        )
+    if status == 404:
+        return (
+            f"Mistral returned HTTP 404 for the {resource}: {detail}. "
+            "Check the configured model and API base URL.",
+            "provider_error",
+        )
+    if status >= 500:
+        return (
+            f"Mistral's service returned HTTP {status} while handling the {resource}: "
+            f"{detail}. Try again in a moment.",
+            "provider_error",
+        )
+    return (
+        f"Mistral failed to handle the {resource} (HTTP {status}): {detail}.",
+        "provider_error",
+    )
+
+
 def _open_url(request: urllib.request.Request, timeout: float) -> Any:
     """Small seam so tests can fake timeouts/connection failures."""
     return urllib.request.urlopen(request, timeout=timeout)
 
 
-def _read_bounded(response: Any, max_bytes: int, error_type: str) -> bytes:
+def _read_bounded(
+    response: Any, max_bytes: int, error_type: str, label: str = "Mistral"
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -105,7 +178,8 @@ def _read_bounded(response: Any, max_bytes: int, error_type: str) -> bytes:
         total += len(chunk)
         if total > max_bytes:
             raise _ImageGenError(
-                f"response exceeds the {max_bytes} byte limit", error_type
+                f"{label} response exceeds the {_limit_label(max_bytes)} limit",
+                error_type,
             )
         chunks.append(chunk)
     return b"".join(chunks)
@@ -138,35 +212,43 @@ def _http_request(
         return int(exc.code), dict(exc.headers.items()), raw
     except (socket.timeout, TimeoutError) as exc:
         raise _ImageGenError(
-            f"{label} request timed out after {timeout:g}s", "timeout"
+            f"{label} timed out after {timeout:g}s. Check your connection and try again.",
+            "timeout",
         ) from exc
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         if isinstance(reason, (socket.timeout, TimeoutError)):
             raise _ImageGenError(
-                f"{label} request timed out after {timeout:g}s", "timeout"
+                f"{label} timed out after {timeout:g}s. Check your connection and try again.",
+                "timeout",
             ) from exc
         raise _ImageGenError(
-            f"{label} connection error: {_truncate(str(reason), 240)}",
+            f"{label} connection error: {_truncate(str(reason), 240)}. "
+            "Check your connection and try again.",
             "connection_error",
         ) from exc
     except OSError as exc:
         raise _ImageGenError(
-            f"{label} connection error: {_truncate(str(exc), 240)}", "connection_error"
+            f"{label} connection error: {_truncate(str(exc), 240)}. "
+            "Check your connection and try again.",
+            "connection_error",
         ) from exc
     try:
         with response:
-            raw = _read_bounded(response, max_bytes, oversized_error_type)
+            raw = _read_bounded(response, max_bytes, oversized_error_type, label)
             return int(getattr(response, "status", 200)), dict(response.headers.items()), raw
     except _ImageGenError:
         raise
     except (socket.timeout, TimeoutError) as exc:
         raise _ImageGenError(
-            f"{label} request timed out after {timeout:g}s", "timeout"
+            f"{label} timed out after {timeout:g}s. Check your connection and try again.",
+            "timeout",
         ) from exc
     except OSError as exc:
         raise _ImageGenError(
-            f"{label} connection error: {_truncate(str(exc), 240)}", "connection_error"
+            f"{label} connection error: {_truncate(str(exc), 240)}. "
+            "Check your connection and try again.",
+            "connection_error",
         ) from exc
 
 
@@ -183,12 +265,18 @@ def _error_message(raw: bytes | str) -> str:
                 value = error.get(key)
                 if isinstance(value, str) and value.strip():
                     return _truncate(value)
-        elif isinstance(error, str) and error.strip():
+            return "Mistral did not provide an error message"
+        if isinstance(error, str) and error.strip():
             return _truncate(error)
         for key in ("message", "detail", "type"):
             value = parsed.get(key)
             if isinstance(value, str) and value.strip():
                 return _truncate(value)
+        return "Mistral did not provide an error message"
+    if isinstance(parsed, str) and parsed.strip():
+        return _truncate(parsed)
+    if not isinstance(parsed, (int, float, bool)) and parsed is not None:
+        return "Mistral returned an unexpected error body"
     return _truncate(text)
 
 
@@ -211,22 +299,32 @@ def _request_json(
     )
     text = raw.decode("utf-8", "replace")
     if status < 200 or status >= 300:
-        error_type = "auth_error" if status in (401, 403) else "provider_error"
+        message, error_type = _http_error_copy(
+            status, _error_message(raw), resource="image request"
+        )
         raise _ImageGenError(
-            f"Mistral image generation failed ({status}): {_error_message(raw)}",
+            message,
             error_type,
             status=status,
             body=text,
         )
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except json.JSONDecodeError:
         raise _ImageGenError(
-            f"Mistral returned invalid JSON: {exc}", "provider_error", status=status, body=text
-        ) from exc
+            "Mistral returned invalid JSON for the image request. "
+            "Try again; if it keeps happening, check Mistral's status page.",
+            "provider_error",
+            status=status,
+            body=text,
+        )
     if not isinstance(parsed, dict):
         raise _ImageGenError(
-            "Mistral returned an unexpected response shape", "provider_error", status=status, body=text
+            "Mistral returned an unexpected response shape for the image request. "
+            "Try again; if it keeps happening, check Mistral's status page.",
+            "provider_error",
+            status=status,
+            body=text,
         )
     return parsed
 
@@ -251,8 +349,16 @@ def _request_bytes(
         oversized_error_type=error_type,
     )
     if status < 200 or status >= 300:
+        resource = label.strip()
+        if resource.lower().startswith("mistral "):
+            resource = resource[len("Mistral ") :]
+        message, _status_error_type = _http_error_copy(
+            status,
+            _error_message(raw),
+            resource=(resource or "request").lower(),
+        )
         raise _ImageGenError(
-            f"{label} failed ({status}): {_error_message(raw)}",
+            message,
             error_type,
             status=status,
             body=raw.decode("utf-8", "replace"),
@@ -610,6 +716,31 @@ def _budget_exhausted(client: Any, body: str) -> bool:
     return _is_budget_error(parsed) or _is_budget_error(parsed.get("error"))
 
 
+def _quota_exhausted_message(exc: _ImageGenError, *, fallback: str) -> str:
+    detail = _error_message(exc.body) if exc.body else _truncate(exc.message, 300)
+    if detail.lower().startswith("mistral image generation failed"):
+        detail = detail.split(":", 1)[-1].strip()
+    detail = detail.rstrip(".")
+    if fallback == "both":
+        return (
+            f"Image generation failed: Mistral's plan quota is exhausted (HTTP 402: {detail}). "
+            "Both the Vibe credential and MISTRAL_API_KEY received the same Vibe-usage error, "
+            "so switching keys or retrying will not work. Wait for the Vibe usage to reset "
+            "(time shown above) or enable pay-as-you-go in the Mistral console."
+        )
+    if fallback == "disabled":
+        reason = "MISTRAL_API_KEY fallback is disabled (env_key_fallback=false)."
+    elif fallback == "missing":
+        reason = "MISTRAL_API_KEY is not set, so there is no fallback key."
+    else:
+        reason = "No different MISTRAL_API_KEY fallback is available."
+    return (
+        f"Image generation failed: Mistral's plan quota is exhausted (HTTP 402: {detail}). "
+        f"{reason} Image generation will keep failing until the Vibe usage resets "
+        "(time shown above) or pay-as-you-go is enabled in the Mistral console."
+    )
+
+
 def _is_native_key(client: Any, settings: dict[str, Any], key: str) -> bool:
     """Whether ``key`` is a Vibe credential (so Vibe attribution applies)."""
     getter = _client_attr(client, "vibe_native_key")
@@ -697,7 +828,10 @@ def download_file(
         label="Mistral file download",
     )
     if not raw:
-        raise _ImageGenError(f"Mistral file {file_id} returned 0 bytes", "empty_response")
+        raise _ImageGenError(
+            f"Mistral returned an empty image file (0 bytes, file id {file_id}). Try again.",
+            "empty_response",
+        )
     return raw
 
 
@@ -790,17 +924,28 @@ class VibeImageGenProvider(ImageGenProvider):
             model = DEFAULT_MODEL
 
         def fail(message: str, error_type: str) -> dict[str, Any]:
-            return error_response(
-                error=message,
+            error = _normalize_error_message(message)
+            result = error_response(
+                error=error,
                 error_type=error_type,
                 provider=PROVIDER_NAME,
                 model=model,
                 prompt=prompt_text,
                 aspect_ratio=aspect,
             )
+            if isinstance(result, dict):
+                # The desktop tool row uses `context` for its detail text and
+                # dedups it against the error summary; matching the two keeps
+                # a failed image call to one readable error paragraph instead
+                # of appending the raw result-field block.
+                result["context"] = error
+            return result
 
         if not isinstance(prompt, str) or not prompt.strip():
-            return fail("Prompt is required and must be a non-empty string", "invalid_input")
+            return fail(
+                "Prompt is required and must be a non-empty string. Describe the image you want.",
+                "invalid_input",
+            )
 
         try:
             return self._generate(
@@ -814,7 +959,9 @@ class VibeImageGenProvider(ImageGenProvider):
             )
         except Exception as exc:
             return fail(
-                f"Unexpected Vibe image generation error: {_truncate(str(exc), 240)}",
+                "Unexpected error while generating the image with Mistral Vibe: "
+                f"{_truncate(str(exc), 200)}. Try again; if it keeps happening, "
+                "check the Hermes logs.",
                 "provider_error",
             )
 
@@ -867,6 +1014,16 @@ class VibeImageGenProvider(ImageGenProvider):
         except _ImageGenError as exc:
             fallback = self._fallback_key_after_budget(settings, key, exc)
             if not fallback:
+                if exc.status == 402 and exc.body and _budget_exhausted(self._client, exc.body):
+                    if not _env_key_allowed(self._client, settings):
+                        reason = "disabled"
+                    elif not _fallback_api_key(self._client):
+                        reason = "missing"
+                    else:
+                        reason = "same"
+                    return fail(
+                        _quota_exhausted_message(exc, fallback=reason), exc.error_type
+                    )
                 return fail(exc.message, exc.error_type)
             key = fallback
             # Vibe's attribution metadata routes requests to the Vibe allowance,
@@ -876,15 +1033,31 @@ class VibeImageGenProvider(ImageGenProvider):
             try:
                 result = self._post_conversation(base_url, retry_payload, key)
             except _ImageGenError as retry_exc:
+                if (
+                    retry_exc.status == 402
+                    and retry_exc.body
+                    and _budget_exhausted(self._client, retry_exc.body)
+                ):
+                    return fail(
+                        _quota_exhausted_message(retry_exc, fallback="both"),
+                        retry_exc.error_type,
+                    )
                 return fail(retry_exc.message, retry_exc.error_type)
 
         outputs = result.get("outputs")
         files = extract_tool_files(outputs)
         if not files:
-            message = "Mistral returned no image"
             text = extract_text(outputs)
             if text:
-                message = f"{message}: {_truncate(text, 300)}"
+                message = (
+                    "Mistral did not return an image file for this request. "
+                    f"Mistral said: {_truncate(text, 300)}"
+                )
+            else:
+                message = (
+                    "Mistral did not return an image file for this request. "
+                    "Try rephrasing the prompt or retrying."
+                )
             return fail(message, "empty_response")
 
         download_headers = _request_headers(self._client, key, self._session_id, json_body=False)
@@ -902,7 +1075,11 @@ class VibeImageGenProvider(ImageGenProvider):
                     base64.b64encode(raw).decode("ascii"), prefix="vibe", extension=extension
                 )
             except Exception as exc:
-                return fail(f"Could not save generated image: {exc}", "io_error")
+                return fail(
+                    "Generated the image, but could not save it to the Hermes cache: "
+                    f"{_truncate(str(exc), 200)}",
+                    "io_error",
+                )
             saved.append(str(path))
             file_ids.append(file_id)
 
